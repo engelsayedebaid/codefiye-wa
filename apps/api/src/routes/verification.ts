@@ -146,11 +146,13 @@ export function verificationRoutes({ sql, throttle, encryptionKey }: Deps): Fast
         const ttl = Math.min(req.body.ttlSeconds ?? settings.ttlSeconds, limits.ttlSeconds, VERIFICATION_TTL_MAX_SEC);
 
         // Per number, per workspace and per caller: a burst of requests can't be used to enumerate or spam.
+        // A person retrying their own verification is normal, so the number's window is generous; the
+        // workspace cap is what actually stops abuse.
         await throttle.consume(
           [
             { key: `vf:ws:${workspaceId}`, limit: 120, windowSec: 3600 },
-            ...(requested ? [{ key: `vf:phone:${workspaceId}:${requested}`, limit: 5, windowSec: 3600 }] : []),
-            { key: `vf:ip:${req.ip}`, limit: 30, windowSec: 3600 },
+            ...(requested ? [{ key: `vf:phone:${workspaceId}:${requested}`, limit: 10, windowSec: 3600 }] : []),
+            { key: `vf:ip:${req.ip}`, limit: 120, windowSec: 3600 },
           ],
           'Too many verification requests. Try again later.',
         );
