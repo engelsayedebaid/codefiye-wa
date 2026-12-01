@@ -45,6 +45,7 @@ const SessionDetailPage = lazy(() => loadChunk(() => import('./pages/SessionDeta
 const TemplatesPage = lazy(() => loadChunk(pageChunks['/templates']).then((m) => ({ default: m.TemplatesPage })));
 const KeysPage = lazy(() => loadChunk(pageChunks['/keys']).then((m) => ({ default: m.KeysPage })));
 const OtpPage = lazy(() => loadChunk(pageChunks['/otp']).then((m) => ({ default: m.OtpPage })));
+const VerificationPage = lazy(() => loadChunk(pageChunks['/verification']).then((m) => ({ default: m.VerificationPage })));
 const SubscriptionPage = lazy(() => loadChunk(pageChunks['/subscription']).then((m) => ({ default: m.SubscriptionPage })));
 const AdminPage = lazy(() => loadChunk(pageChunks['/admin']).then((m) => ({ default: m.AdminPage })));
 const AdsPage = lazy(() => loadChunk(pageChunks['/ads']).then((m) => ({ default: m.AdsPage })));
@@ -242,6 +243,8 @@ function AppPage({ path }: { path: string }) {
       return <KeysPage />;
     case '/otp':
       return <OtpPage />;
+    case '/verification':
+      return <VerificationPage />;
     case '/subscription':
       return <SubscriptionPage />;
     case '/admin':

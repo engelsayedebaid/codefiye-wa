@@ -5,6 +5,7 @@ export const pageChunks = {
   '/templates': () => import('./pages/Templates'),
   '/keys': () => import('./pages/Keys'),
   '/otp': () => import('./pages/Otp'),
+  '/verification': () => import('./pages/Verification'),
   '/subscription': () => import('./pages/Subscription'),
   '/admin': () => import('./pages/Admin'),
   '/ads': () => import('./pages/Ads'),

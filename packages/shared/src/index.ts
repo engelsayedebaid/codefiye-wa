@@ -23,3 +23,4 @@ export * from './site';
 export * from './site-schema';
 export * from './templates';
 export * from './sync';
+export * from './verification';

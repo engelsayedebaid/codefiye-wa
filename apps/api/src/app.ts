@@ -42,6 +42,7 @@ import { planPricingRoutes } from './routes/plan-pricing';
 import { sessionRoutes } from './routes/sessions';
 import { siteRoutes } from './routes/site';
 import { templateRoutes } from './routes/templates';
+import { verificationRoutes } from './routes/verification';
 
 /** Floor for dashboard sessions, so browsing the console on a small plan doesn't trip the API limit. */
 const CONSOLE_RPM = 240;
@@ -308,6 +309,7 @@ export async function buildApp(deps: Deps, options: AppOptions) {
       await api.register(sessionRoutes(deps));
       await api.register(messageRoutes(deps));
       await api.register(otpGatewayRoutes(deps));
+      await api.register(verificationRoutes(deps));
       await api.register(keyRoutes(deps));
       await api.register(templateRoutes(deps));
       await api.register(eventRoutes(deps));

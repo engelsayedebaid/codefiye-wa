@@ -44,3 +44,11 @@ export function deriveKey(master: Buffer, salt: string): Buffer {
 export function otpDeliveryKey(master: Buffer): Buffer {
   return Buffer.from(hkdfSync('sha256', master, Buffer.from('otp-delivery'), Buffer.from('otp-delivery-v1'), 32));
 }
+
+/**
+ * The HMAC key for inbound verification tokens. Kept apart from every other derived key, so a token
+ * hash can only be checked by a process holding AUTH_ENCRYPTION_KEY (the API and the workers).
+ */
+export function verificationTokenKey(master: Buffer): Buffer {
+  return Buffer.from(hkdfSync('sha256', master, Buffer.from('inbound-verification'), Buffer.from('inbound-verification-v1'), 32));
+}

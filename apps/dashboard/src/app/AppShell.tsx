@@ -18,6 +18,7 @@ import {
   Megaphone,
   MessagesSquare,
   PanelLeft,
+  QrCode,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -120,6 +121,7 @@ function useNav() {
       { href: '/templates', label: n.templates, icon: FileText },
       { href: '/keys', label: n.keys, icon: KeyRound },
       { href: '/otp', label: n.otp, icon: ShieldCheck },
+      { href: '/verification', label: n.verification, icon: QrCode },
       { href: '/ads', label: n.ads, icon: Megaphone, badge: adsBadge },
       { href: '/subscription', label: n.subscription, icon: CircleDollarSign },
     ] as NavItem[],
@@ -623,6 +625,9 @@ function useLiveCache() {
       case 'chat.read':
       case 'chats.synced':
         invalidate(qk.chats.numbers);
+        break;
+      case 'whatsapp.verification.completed':
+        invalidate(qk.verification);
         break;
     }
   });

@@ -12,6 +12,7 @@ export const qk = {
   templates: ['templates'] as const,
   keys: ['keys'] as const,
   otp: ['otp'] as const,
+  verification: ['verification'] as const,
   planRequests: ['plan-requests'] as const,
   /** Accepted payment methods and receiving accounts (what the admin set). */
   paymentMethods: ['payment-methods'] as const,

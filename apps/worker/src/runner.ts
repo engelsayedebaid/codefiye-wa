@@ -68,6 +68,7 @@ import type { AutoReplyHandler } from './autoreply';
 import { MediaError } from './media';
 import { type PageAnswer, SessionSync, SyncSlots } from './sync';
 import { TimeoutError, withTimeout } from './timeout';
+import { handleInboundVerification } from './verification';
 
 export type RunnerContext = {
   sql: Sql;
@@ -425,13 +426,31 @@ export class SessionRunner {
     let chatName = m.isGroup ? await this.nameGroup(m.chatJid) : null;
     chatName ??= await chatDisplayName(sql, this.sessionId, m.chatJid).catch(() => null);
     await this.publish({ type: 'messages.received', data: { id: row.id, from: m.from, type: m.type, text: m.text, chatJid: m.chatJid, pushName: m.pushName, chatName } });
+    // Inbound ("reverse") verification: a message carrying our token is consumed here, before any
+    // other handler sees it. Anything else returns at once and the pipeline below is unchanged.
+    const verification = await handleInboundVerification({
+      sql,
+      sessionId: this.sessionId,
+      workspaceId: this.workspaceId,
+      messageId: row.id,
+      from: m.from,
+      chatJid: m.chatJid,
+      text: m.text,
+      isGroup: m.isGroup,
+      encryptionKey: this.ctx.encryptionKey,
+      log: this.log,
+      publish: (event) => this.publish(event),
+    }).catch((err) => {
+      this.log.error({ err }, 'inbound verification failed');
+      return false;
+    });
     if (this.settings.autoRead) {
       await this.provider?.markRead([m]).catch((err) => this.log.warn({ err }, 'markRead failed'));
       await markChatRead(sql, this.sessionId, m.chatJid);
     }
     await this.onOptOutReply(m);
     // A "stop"/"start" reply is answered by the campaign opt-out above, never by the model.
-    if (!m.isGroup && !optOutReply(m.text)) {
+    if (!verification && !m.isGroup && !optOutReply(m.text)) {
       // The AI agent may answer this message on its own (see autoreply.ts); it never throws.
       await this.ctx.autoReply.handle({
         sessionId: this.sessionId,

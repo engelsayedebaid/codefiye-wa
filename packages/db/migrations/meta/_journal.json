@@ -232,6 +232,13 @@
       "when": 1795050000000,
       "tag": "0032_otp_sender_pools",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796126009399,
+      "tag": "0033_inbound_verification",
+      "breakpoints": true
     }
   ]
 }

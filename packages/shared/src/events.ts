@@ -32,7 +32,12 @@ export type WaEvent =
   /** A conversation sync job moved (status, counters, the conversation in progress). */
   | Base<'sync.progress', SyncProgress>
   /** One line of a sync job's log. */
-  | Base<'sync.log', SyncLogEntry & { jobId: string }>;
+  | Base<'sync.log', SyncLogEntry & { jobId: string }>
+  /**
+   * A user sent the verification token from their own WhatsApp: the number is the sender's, as
+   * WhatsApp reported it. The dashboard refreshes on this; clients poll the status endpoint.
+   */
+  | Base<'whatsapp.verification.completed', { verificationId: string; phoneNumber: string; verifiedAt: string }>;
 
 export type WaEventType = WaEvent['type'];
 

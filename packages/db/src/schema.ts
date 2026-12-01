@@ -24,6 +24,7 @@ import type {
   SyncStatus,
   TemplateCategory,
   TemplateParts,
+  VerificationStatus,
 } from '@wa/shared';
 import { sql } from 'drizzle-orm';
 import {
@@ -1082,6 +1083,68 @@ export const otpUsageDaily = pgTable(
   },
   (t) => [primaryKey({ columns: [t.workspaceId, t.day] })],
 );
+
+/**
+ * One workspace's inbound verification setup: which number receives the tokens, how long a token
+ * lives, and whether a sender whose number WhatsApp hides is told how to show it.
+ * `receiver_session_id` is the number the `wa.me` link points at; the sender is matched on the
+ * workspace, not on this number, so changing it does not strand a pending request.
+ */
+export const whatsappVerificationSettings = pgTable('whatsapp_verification_settings', {
+  workspaceId: uuid()
+    .primaryKey()
+    .references(() => workspaces.id, { onDelete: 'cascade' }),
+  receiverSessionId: uuid().references(() => sessions.id, { onDelete: 'set null' }),
+  enabled: boolean().notNull().default(true),
+  ttlSeconds: integer().notNull().default(900),
+  replyOnUnresolved: boolean().notNull().default(true),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+});
+
+/**
+ * An inbound verification request. Only an HMAC of the token is stored, so a database leak can't be
+ * replayed into a verification. `requested_phone_number` is what the client claims (nullable);
+ * `verified_phone_number` is always the number WhatsApp reported for the message that arrived.
+ * `consumed_message_id` makes a redelivered message a no-op.
+ */
+export const whatsappVerifications = pgTable(
+  'whatsapp_verifications',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    tokenHash: text().notNull().unique(),
+    requestedPhoneNumber: text(),
+    verifiedPhoneNumber: text(),
+    status: text().$type<VerificationStatus>().notNull().default('pending'),
+    metadata: jsonb().$type<Record<string, string>>().notNull().default({}),
+    /** The number the link pointed at when the request was made. */
+    receiverSessionId: uuid().references(() => sessions.id, { onDelete: 'set null' }),
+    /** The session that actually received the message (they may differ after a receiver change). */
+    sessionId: uuid().references(() => sessions.id, { onDelete: 'set null' }),
+    consumedMessageId: bigint({ mode: 'number' }),
+    /** A safe, internal reason: `phone_mismatch`, `sender_unresolved`, … Never message content. */
+    failureReason: text(),
+    /** Messages from other numbers that carried this token (a mismatch is not consumed). */
+    attempts: integer().notNull().default(0),
+    expiresAt: timestamp({ withTimezone: true }).notNull(),
+    verifiedAt: timestamp({ withTimezone: true }),
+    consumedAt: timestamp({ withTimezone: true }),
+    cancelledAt: timestamp({ withTimezone: true }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index().on(t.workspaceId, t.createdAt),
+    index().on(t.workspaceId, t.status, t.expiresAt),
+    index().on(t.status, t.expiresAt),
+  ],
+);
+
+export type WhatsappVerification = typeof whatsappVerifications.$inferSelect;
+export type WhatsappVerificationSettings = typeof whatsappVerificationSettings.$inferSelect;
 
 export type AiProvider = typeof aiProviders.$inferSelect;
 export type AutoReplySettingsRow = typeof autoReplySettings.$inferSelect;
