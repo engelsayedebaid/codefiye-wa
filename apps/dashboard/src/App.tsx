@@ -26,6 +26,9 @@ function loadChunk<T>(load: () => Promise<T>, attempts = 3): Promise<T> {
 // Each area loads on demand: the landing page doesn't download the dashboard, and the reverse.
 const Landing = lazy(() => loadChunk(() => import('./site/Landing')).then((m) => ({ default: m.Landing })));
 const GuidePage = lazy(() => loadChunk(() => import('./site/Guide')).then((m) => ({ default: m.GuidePage })));
+const VerificationGuidePage = lazy(() =>
+  loadChunk(() => import('./site/VerificationDocs')).then((m) => ({ default: m.VerificationGuidePage })),
+);
 const PrivacyPage = lazy(() => loadChunk(() => import('./site/Legal')).then((m) => ({ default: m.PrivacyPage })));
 const TermsPage = lazy(() => loadChunk(() => import('./site/Legal')).then((m) => ({ default: m.TermsPage })));
 const RefundPage = lazy(() => loadChunk(() => import('./site/Legal')).then((m) => ({ default: m.RefundPage })));
@@ -346,6 +349,7 @@ export function App() {
   let page: ReactNode;
   if (path === '/') page = <Landing />;
   else if (path === '/guide') page = <GuidePage />;
+  else if (path === '/guide/whatsapp-verification') page = <VerificationGuidePage />;
   else if (path === '/privacy') page = <PrivacyPage />;
   else if (path === '/terms') page = <TermsPage />;
   else if (path === '/refund') page = <RefundPage />;

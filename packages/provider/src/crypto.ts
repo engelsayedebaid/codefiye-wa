@@ -52,3 +52,11 @@ export function otpDeliveryKey(master: Buffer): Buffer {
 export function verificationTokenKey(master: Buffer): Buffer {
   return Buffer.from(hkdfSync('sha256', master, Buffer.from('inbound-verification'), Buffer.from('inbound-verification-v1'), 32));
 }
+
+/**
+ * Seals the signing secret a workspace's webhook receiver checks. Separate from the token key so a
+ * leaked token hash can't be used to sign a webhook, or the reverse.
+ */
+export function verificationWebhookKey(master: Buffer): Buffer {
+  return Buffer.from(hkdfSync('sha256', master, Buffer.from('verification-webhook'), Buffer.from('verification-webhook-v1'), 32));
+}

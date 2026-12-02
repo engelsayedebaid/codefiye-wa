@@ -10,6 +10,7 @@ import { scrubUrl } from './lib/log';
 import { otpKey, type OtpSender, twilioSender, whatsappSender } from './lib/otp';
 import { isLoopbackUrl } from './lib/public-url';
 import { createThrottle } from './lib/throttle';
+import { startVerificationWebhooks } from './lib/verification-webhooks';
 import { WorkerClient } from './lib/workers';
 
 const config = loadConfig();
@@ -81,6 +82,12 @@ const app = await buildApp(
     cookieSecure: config.COOKIE_SECURE,
   },
 );
+
+// Verification webhooks are signed with a secret sealed under AUTH_ENCRYPTION_KEY; without it there
+// is nothing to deliver.
+const stopWebhooks = config.AUTH_ENCRYPTION_KEY
+  ? startVerificationWebhooks({ sql, encryptionKey: parseKey(config.AUTH_ENCRYPTION_KEY), logger: logger.child({ module: 'verification-webhooks' }) })
+  : null;
 await app.listen({ host: config.API_HOST, port: config.port });
 // Links handed out (XPay webhook URLs, the return link after a bank check) are built from PUBLIC_URL.
 // Left at its localhost default they fall back to each request's own origin; say so, so it gets set.
@@ -103,6 +110,7 @@ async function shutdown(signal: string, code = 0) {
   logger.info({ signal }, 'shutting down');
   setTimeout(() => process.exit(1), 10_000).unref();
   clearInterval(sweep);
+  stopWebhooks?.();
   await app.close().catch(() => {});
   await events.stop().catch(() => {});
   await end().catch(() => {});

@@ -2,13 +2,17 @@ import { describe, expect, it } from 'vitest';
 import {
   extractVerificationToken,
   formatVerificationToken,
+  isValidVerificationWebhookUrl,
   maskVerifiedPhone,
   normalizeVerificationToken,
   verificationMessage,
   verificationPlanLimits,
+  verificationWebhookPayload,
   whatsappDeepLink,
   VERIFICATION_ALPHABET,
   VERIFICATION_TOKEN_LENGTH,
+  VERIFICATION_WEBHOOK_EVENT,
+  VERIFICATION_WEBHOOK_TEST_EVENT,
 } from '../src/verification';
 
 describe('verification tokens', () => {
@@ -87,5 +91,40 @@ describe('masking', () => {
     expect(maskVerifiedPhone('+201012345678')).toBe('+2010••••678');
     expect(maskVerifiedPhone(null)).toBeNull();
     expect(maskVerifiedPhone('123')).toBe('123');
+  });
+});
+
+describe('verification webhooks', () => {
+  it('accepts only a plain public http(s) URL', () => {
+    expect(isValidVerificationWebhookUrl('https://example.com/hooks/wa')).toBe(true);
+    expect(isValidVerificationWebhookUrl('http://example.com:8080/hook')).toBe(true);
+    for (const bad of ['', 'ftp://example.com', 'javascript:alert(1)', 'https://user:pass@example.com', 'not a url']) {
+      expect(isValidVerificationWebhookUrl(bad), bad).toBe(false);
+    }
+  });
+
+  it('builds one documented body for a real delivery and for the test button', () => {
+    const verifiedAt = new Date('2026-12-01T12:00:00.000Z');
+    const real = verificationWebhookPayload({
+      workspaceId: 'ws_1',
+      verificationId: 'v_1',
+      phoneNumber: '+201012345678',
+      requestedPhoneNumber: null,
+      metadata: { order: '42' },
+      createdAt: verifiedAt,
+      expiresAt: verifiedAt,
+      verifiedAt,
+    });
+    expect(real.event).toBe(VERIFICATION_WEBHOOK_EVENT);
+    expect(real.status).toBe('verified');
+    expect(real.verifiedAt).toBe('2026-12-01T12:00:00.000Z');
+    expect(real.metadata).toEqual({ order: '42' });
+    expect(typeof real.sentAt).toBe('string');
+
+    const test = verificationWebhookPayload({ workspaceId: 'ws_1', test: true });
+    expect(test.event).toBe(VERIFICATION_WEBHOOK_TEST_EVENT);
+    expect(test.status).toBe('test');
+    expect(test.verificationId).toBeNull();
+    expect(test.phoneNumber).toBeNull();
   });
 });

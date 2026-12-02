@@ -2,17 +2,26 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
 import { api, errorMessage } from '../api';
 import { useI18n } from '../i18n';
-import { CircleCheck, Clock, Inbox, MessageCircle, ShieldCheck, Smartphone, X } from '../icons';
+import { CircleCheck, Clock, Inbox, MessageCircle, Send, ShieldCheck, Smartphone, X } from '../icons';
 import { qk } from '../queries';
 import type { Session } from '../types';
 import { Badge, Button, buttonClass, Card, CopyField, cx, EmptyState, ErrorNote, Field, LoadError, Loading, PageHeader, Phone, Select, SuccessNote, TONES, type Tone } from '../ui';
 
 type Status = 'pending' | 'verified' | 'expired' | 'failed' | 'cancelled';
 
+type WebhookSettings = {
+  url: string | null;
+  hasSecret: boolean;
+  lastStatus: number | null;
+  lastAt: string | null;
+  lastError: string | null;
+};
+
 type Settings = {
   enabled: boolean;
   ttlSeconds: number;
   replyOnUnresolved: boolean;
+  webhook: WebhookSettings;
   receiver: { id: string; name: string; phone: string | null; status: string; connected: boolean } | null;
 };
 
@@ -65,12 +74,16 @@ export function VerificationPage() {
   const [ttl, setTtl] = useState('900');
   const [enabled, setEnabled] = useState(true);
   const [replyUnresolved, setReplyUnresolved] = useState(true);
+  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookSecret, setWebhookSecret] = useState<string | null>(null);
+  const [webhookResult, setWebhookResult] = useState<{ ok: boolean; status: number | null; error: string | null } | null>(null);
   useEffect(() => {
     if (!settings) return;
     setReceiverId(settings.receiver?.id ?? '');
     setTtl(String(settings.ttlSeconds));
     setEnabled(settings.enabled);
     setReplyUnresolved(settings.replyOnUnresolved);
+    setWebhookUrl(settings.webhook.url ?? '');
   }, [settings]);
 
   const [phone, setPhone] = useState('');
@@ -82,18 +95,42 @@ export function VerificationPage() {
   const refresh = () => void queryClient.invalidateQueries({ queryKey: qk.verification });
 
   const save = useMutation({
-    mutationFn: () =>
-      api('/api/v1/verification/whatsapp/settings', {
+    mutationFn: (opts?: { rotate?: boolean }) =>
+      api<{ settings: Settings; webhookSecret?: string }>('/api/v1/verification/whatsapp/settings', {
         method: 'PATCH',
-        body: { receiverSessionId: receiverId || null, ttlSeconds: Number(ttl), enabled, replyOnUnresolved: replyUnresolved },
+        body: {
+          receiverSessionId: receiverId || null,
+          ttlSeconds: Number(ttl),
+          enabled,
+          replyOnUnresolved: replyUnresolved,
+          webhookUrl: webhookUrl.trim() || null,
+          ...(opts?.rotate ? { rotateWebhookSecret: true } : {}),
+        },
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
       setError(null);
       setNotice(v.saved);
+      if (res.webhookSecret) setWebhookSecret(res.webhookSecret);
+      setWebhookResult(null);
       refresh();
     },
     onError: (err) => {
       setNotice(null);
+      setError(errorMessage(err));
+    },
+  });
+
+  const testWebhook = useMutation({
+    mutationFn: () =>
+      api<{ ok: boolean; status: number | null; error: string | null }>('/api/v1/verification/whatsapp/webhook/test', { method: 'POST' }),
+    onSuccess: (res) => {
+      setError(null);
+      setNotice(null);
+      setWebhookResult(res);
+      refresh();
+    },
+    onError: (err) => {
+      setWebhookResult(null);
       setError(errorMessage(err));
     },
   });
@@ -217,6 +254,70 @@ export function VerificationPage() {
             {v.save}
           </Button>
         </div>
+      </Card>
+
+      <Card title={v.webhook.title} description={v.webhook.text} bodyClassName="grid gap-4">
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+          <Field
+            label={v.webhook.url}
+            placeholder="https://example.com/webhooks/wa"
+            className="ltr"
+            value={webhookUrl}
+            onChange={(e) => setWebhookUrl(e.target.value)}
+            inputMode="url"
+            autoComplete="url"
+          />
+          <Button variant="brand" loading={save.isPending} onClick={() => save.mutate()}>
+            {v.save}
+          </Button>
+        </div>
+        <p className="text-xs leading-5 text-muted">{v.webhook.urlHint}</p>
+
+        {webhookSecret ? (
+          <div className="space-y-2 rounded-2xl border border-brand/40 bg-brand/5 p-4">
+            <p className="text-sm font-medium">{v.webhook.secretOnce}</p>
+            <CopyField value={webhookSecret} />
+          </div>
+        ) : settings?.webhook.hasSecret ? (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="text-muted">{v.webhook.secret}:</span>
+            <code className="ltr rounded-md bg-raised px-2 py-1 font-mono text-xs">whsec_••••••••</code>
+            <Button variant="outline" size="sm" loading={save.isPending} disabled={!webhookUrl.trim()} onClick={() => save.mutate({ rotate: true })}>
+              {v.webhook.rotate}
+            </Button>
+          </div>
+        ) : (
+          <p className="text-xs text-muted">{v.webhook.secretMissing}</p>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
+          <Button
+            variant="outline"
+            icon={<Send className="size-4" />}
+            loading={testWebhook.isPending}
+            disabled={!settings?.webhook.url}
+            onClick={() => testWebhook.mutate()}
+          >
+            {v.webhook.test}
+          </Button>
+          <a href="/guide/whatsapp-verification" target="_blank" rel="noreferrer" className="text-sm font-medium text-brand hover:text-brand-strong">
+            {v.webhook.docs}
+          </a>
+          <span className="text-xs text-muted">
+            {settings?.webhook.lastAt
+              ? settings.webhook.lastStatus !== null && settings.webhook.lastStatus < 300
+                ? v.webhook.lastOk(settings.webhook.lastStatus, fmt.timeAgo(settings.webhook.lastAt))
+                : v.webhook.lastFailed(settings.webhook.lastError ?? '—', fmt.timeAgo(settings.webhook.lastAt))
+              : v.webhook.never}
+          </span>
+        </div>
+        {webhookResult ? (
+          webhookResult.ok ? (
+            <SuccessNote>{v.webhook.testOk(webhookResult.status ?? 200)}</SuccessNote>
+          ) : (
+            <ErrorNote>{v.webhook.testFailed(webhookResult.error ?? '—')}</ErrorNote>
+          )
+        ) : null}
       </Card>
 
       <Card title={v.tryTitle} description={v.tryText} bodyClassName="grid gap-5">

@@ -4,6 +4,8 @@ import {
   type VerificationStatus,
   VERIFICATION_ALPHABET,
   VERIFICATION_TOKEN_LENGTH,
+  VERIFICATION_WEBHOOK_MAX_ATTEMPTS,
+  VERIFICATION_WEBHOOK_RETRY_SECONDS,
 } from '@wa/shared';
 import type { Sql } from './client';
 
@@ -66,6 +68,15 @@ export async function consumeInboundVerification(
         session_id = ${input.sessionId},
         consumed_message_id = ${input.messageId},
         failure_reason = null,
+        -- A webhook, when the workspace has one, is due as soon as the row is verified. When there is
+        -- none this stays null, so a URL added later never replays old verifications.
+        webhook_next_at = case
+          when exists (
+            select 1 from whatsapp_verification_settings s
+            where s.workspace_id = whatsapp_verifications.workspace_id and s.webhook_url is not null
+          ) then now()
+          else null
+        end,
         updated_at = now()
     where token_hash = ${input.tokenHash}
       and workspace_id = ${input.workspaceId}
@@ -169,15 +180,35 @@ export async function listVerifications(sql: Sql, workspaceId: string, limit = 5
 }
 
 /** The number the link points at, with enough about it for the dashboard to warn when it's offline. */
+export type VerificationWebhookInfo = {
+  url: string | null;
+  /** Whether a signing secret exists. The secret itself never leaves the API. */
+  hasSecret: boolean;
+  lastStatus: number | null;
+  lastAt: string | null;
+  lastError: string | null;
+};
+
 export async function loadVerificationSettings(
   sql: Sql,
   workspaceId: string,
-): Promise<{ enabled: boolean; ttlSeconds: number; replyOnUnresolved: boolean; receiver: { id: string; name: string; phone: string | null; status: string; connected: boolean } | null }> {
+): Promise<{
+  enabled: boolean;
+  ttlSeconds: number;
+  replyOnUnresolved: boolean;
+  webhook: VerificationWebhookInfo;
+  receiver: { id: string; name: string; phone: string | null; status: string; connected: boolean } | null;
+}> {
   const [row] = await sql<
     {
       enabled: boolean;
       ttl_seconds: number;
       reply_on_unresolved: boolean;
+      webhook_url: string | null;
+      has_secret: boolean;
+      webhook_last_status: number | null;
+      webhook_last_at: Date | null;
+      webhook_last_error: string | null;
       session_id: string | null;
       name: string | null;
       phone: string | null;
@@ -186,6 +217,8 @@ export async function loadVerificationSettings(
     }[]
   >`
     select s.enabled, s.ttl_seconds, s.reply_on_unresolved,
+      s.webhook_url, s.webhook_secret is not null as has_secret,
+      s.webhook_last_status, s.webhook_last_at, s.webhook_last_error,
       r.id as session_id, r.name, r.phone, r.status, r.desired_state
     from whatsapp_verification_settings s
     left join sessions r on r.id = s.receiver_session_id and r.workspace_id = s.workspace_id
@@ -204,6 +237,144 @@ export async function loadVerificationSettings(
     enabled: row?.enabled ?? true,
     ttlSeconds: row?.ttl_seconds ?? 900,
     replyOnUnresolved: row?.reply_on_unresolved ?? true,
+    webhook: {
+      url: row?.webhook_url ?? null,
+      hasSecret: row?.has_secret ?? false,
+      lastStatus: row?.webhook_last_status ?? null,
+      lastAt: row?.webhook_last_at ? new Date(row.webhook_last_at).toISOString() : null,
+      lastError: row?.webhook_last_error ?? null,
+    },
     receiver,
   };
+}
+
+// --- webhook delivery ----------------------------------------------------------------------------
+
+/** One verified request whose webhook is due. Claimed by the API, delivered in the background. */
+export type DueVerificationWebhook = {
+  id: string;
+  workspaceId: string;
+  requestedPhoneNumber: string | null;
+  phoneNumber: string;
+  metadata: Record<string, string>;
+  attempts: number;
+  createdAt: Date;
+  expiresAt: Date;
+  verifiedAt: Date;
+};
+
+/**
+ * Claims the due webhooks atomically (`for update skip locked`), so two API instances never send the
+ * same one. Each claim consumes an attempt and parks the row for a minute: if the process dies
+ * before it records the result, the delivery is retried instead of lost.
+ */
+export async function claimDueVerificationWebhooks(sql: Sql, limit = 10): Promise<DueVerificationWebhook[]> {
+  const rows = await sql<
+    {
+      id: string;
+      workspace_id: string;
+      requested_phone_number: string | null;
+      verified_phone_number: string;
+      metadata: Record<string, string>;
+      webhook_attempts: number;
+      created_at: Date;
+      expires_at: Date;
+      verified_at: Date;
+    }[]
+  >`
+    with due as (
+      select v.id
+      from whatsapp_verifications v
+      join whatsapp_verification_settings s on s.workspace_id = v.workspace_id
+      where v.webhook_next_at is not null
+        and v.webhook_delivered_at is null
+        and v.webhook_attempts < ${VERIFICATION_WEBHOOK_MAX_ATTEMPTS}
+        and v.webhook_next_at <= now()
+        and s.webhook_url is not null
+        and s.webhook_secret is not null
+      order by v.webhook_next_at
+      limit ${limit}
+      for update of v skip locked
+    )
+    update whatsapp_verifications v
+    set webhook_attempts = v.webhook_attempts + 1,
+        webhook_next_at = now() + interval '1 minute',
+        updated_at = now()
+    from due
+    where v.id = due.id
+    returning v.id, v.workspace_id, v.requested_phone_number, v.verified_phone_number, v.metadata,
+      v.webhook_attempts, v.created_at, v.expires_at, v.verified_at`;
+  return rows.map((r) => ({
+    id: r.id,
+    workspaceId: r.workspace_id,
+    requestedPhoneNumber: r.requested_phone_number,
+    phoneNumber: r.verified_phone_number,
+    metadata: r.metadata ?? {},
+    attempts: r.webhook_attempts,
+    createdAt: new Date(r.created_at),
+    expiresAt: new Date(r.expires_at),
+    verifiedAt: new Date(r.verified_at),
+  }));
+}
+
+/** The URL and sealed secret for a batch of workspaces (the API decrypts the secret). */
+export async function loadVerificationWebhookTargets(
+  sql: Sql,
+  workspaceIds: string[],
+): Promise<Map<string, { url: string | null; sealedSecret: string | null }>> {
+  if (workspaceIds.length === 0) return new Map();
+  const rows = await sql<{ workspace_id: string; webhook_url: string | null; webhook_secret: string | null }[]>`
+    select workspace_id, webhook_url, webhook_secret
+    from whatsapp_verification_settings
+    where workspace_id in ${sql(workspaceIds)}`;
+  return new Map(rows.map((r) => [r.workspace_id, { url: r.webhook_url, sealedSecret: r.webhook_secret }]));
+}
+
+/**
+ * Records the outcome of one attempt. A failure schedules the next attempt on the shared backoff
+ * (1m, 5m, 30m, 2h, 6h, 24h) and the last attempt gives up; success stops for good. The settings row
+ * keeps the last attempt either way, so the dashboard can show whether the receiver is healthy.
+ */
+export async function settleVerificationWebhook(
+  sql: Sql,
+  input: { id: string; workspaceId: string; ok: boolean; status: number | null; error: string | null; attempts: number },
+): Promise<void> {
+  const error = input.error ? input.error.slice(0, 500) : null;
+  const exhausted = !input.ok && input.attempts >= VERIFICATION_WEBHOOK_MAX_ATTEMPTS;
+  const delay = VERIFICATION_WEBHOOK_RETRY_SECONDS[Math.min(Math.max(input.attempts - 1, 0), VERIFICATION_WEBHOOK_RETRY_SECONDS.length - 1)]!;
+
+  if (input.ok) {
+    await sql`
+      update whatsapp_verifications
+      set webhook_delivered_at = now(), webhook_next_at = null, webhook_last_error = null, updated_at = now()
+      where id = ${input.id}`;
+  } else if (exhausted) {
+    await sql`
+      update whatsapp_verifications
+      set webhook_next_at = null, webhook_last_error = ${`gave_up: ${error ?? 'delivery failed'}`}, updated_at = now()
+      where id = ${input.id}`;
+  } else {
+    await sql`
+      update whatsapp_verifications
+      set webhook_next_at = now() + make_interval(secs => ${delay}), webhook_last_error = ${error}, updated_at = now()
+      where id = ${input.id}`;
+  }
+
+  await sql`
+    update whatsapp_verification_settings
+    set webhook_last_status = ${input.status}, webhook_last_at = now(),
+        webhook_last_error = ${input.ok ? null : (exhausted ? `gave_up: ${error ?? 'delivery failed'}` : error)},
+        updated_at = now()
+    where workspace_id = ${input.workspaceId}`;
+}
+
+/**
+ * A webhook URL that changed (or was removed) must not receive verifications that completed under
+ * the old one: their deliveries are dropped, not replayed to the new address. New ones still go out.
+ */
+export async function resetPendingVerificationWebhooks(sql: Sql, workspaceId: string): Promise<void> {
+  await sql`
+    update whatsapp_verifications
+    set webhook_next_at = null, updated_at = now()
+    where workspace_id = ${workspaceId} and webhook_delivered_at is null and webhook_next_at is not null`;
 }

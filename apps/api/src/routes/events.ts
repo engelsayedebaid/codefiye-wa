@@ -23,7 +23,7 @@ export function eventRoutes({ events }: Deps): FastifyPluginAsyncZod {
           summary: 'Live event stream (SSE)',
           description:
             'Events: session.status, qrcode.updated, pairing.updated, messages.received, messages.update, messages.created, poll.vote, ' +
-            'presence.update, chat.read, chats.synced. ' +
+            'presence.update, chat.read, chats.synced, whatsapp.verification.completed. ' +
             '`resync` means events may have been missed (e.g. after a reconnect): reload your state.',
         },
       },

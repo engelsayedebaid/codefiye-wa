@@ -58,35 +58,44 @@ export function PlanCard({ plan, current, action, embedded }: { plan: PricedPlan
       <p className="mt-5 min-h-[4.25rem] text-sm leading-relaxed text-ink-2">{t.plans.blurbs[plan.id]}</p>
       <div className="my-6 h-px bg-line" />
       <ul className="flex-1 space-y-3.5">
-        {t.plans.features(plan).map((f) => (
-          <li key={f} className="flex items-start gap-3 text-sm">
-            <span
-              className={cx(
-                'mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full',
-                plan.popular ? 'bg-brand/15 text-brand' : 'bg-ink/[0.07] text-ink-2',
+        {t.plans.features(plan).map((f) => {
+          // The new capabilities carry a badge and two short lines, so the card says what they mean.
+          const details =
+            f === t.plans.verificationFeature
+              ? t.plans.verificationDetails
+              : plan.id === 'business' && f === t.plans.chatsFeature
+                ? t.plans.chatsDetails
+                : null;
+          return (
+            <li key={f} className="flex items-start gap-3 text-sm">
+              <span
+                className={cx(
+                  'mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full',
+                  plan.popular ? 'bg-brand/15 text-brand' : 'bg-ink/[0.07] text-ink-2',
+                )}
+              >
+                <Check className="size-3" strokeWidth={3} />
+              </span>
+              {details ? (
+                <div className="min-w-0">
+                  <span className="flex flex-wrap items-center gap-2 font-medium">
+                    {f}
+                    <span className="rounded-full border border-brand/40 bg-brand/10 px-2 py-px text-[11px] leading-4 font-semibold text-brand">{t.plans.newBadge}</span>
+                  </span>
+                  <ul className="mt-2 space-y-1.5 border-s border-brand/30 ps-3">
+                    {details.map((d) => (
+                      <li key={d} className="text-xs leading-snug text-muted">
+                        {d}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <span className="text-ink-2">{f}</span>
               )}
-            >
-              <Check className="size-3" strokeWidth={3} />
-            </span>
-            {plan.id === 'business' && f === t.plans.chatsFeature ? (
-              <div className="min-w-0">
-                <span className="flex flex-wrap items-center gap-2 font-medium">
-                  {f}
-                  <span className="rounded-full border border-brand/40 bg-brand/10 px-2 py-px text-[11px] leading-4 font-semibold text-brand">{t.plans.newBadge}</span>
-                </span>
-                <ul className="mt-2 space-y-1.5 border-s border-brand/30 ps-3">
-                  {t.plans.chatsDetails.map((d) => (
-                    <li key={d} className="text-xs leading-snug text-muted">
-                      {d}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : (
-              <span className="text-ink-2">{f}</span>
-            )}
-          </li>
-        ))}
+            </li>
+          );
+        })}
       </ul>
       <div className="mt-8">
         {action ?? (

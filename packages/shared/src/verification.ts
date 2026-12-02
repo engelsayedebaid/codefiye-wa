@@ -131,3 +131,74 @@ export function maskVerifiedPhone(phone: string | null | undefined): string | nu
   if (digits.length < 9) return phone;
   return `+${digits.slice(0, 4)}••••${digits.slice(-3)}`;
 }
+
+// --- webhooks ------------------------------------------------------------------------------------
+
+/** The event sent to a workspace's webhook when an inbound verification completes. */
+export const VERIFICATION_WEBHOOK_EVENT = 'whatsapp.verification.verified';
+/** Sent by the dashboard's "Test webhook" button; never produced by a real verification. */
+export const VERIFICATION_WEBHOOK_TEST_EVENT = 'whatsapp.verification.test';
+/** Attempts before a delivery is given up: the first try plus six retries (up to ~32 hours). */
+export const VERIFICATION_WEBHOOK_MAX_ATTEMPTS = 7;
+/** Seconds before attempts 2…7: 1m, 5m, 30m, 2h, 6h, 24h. */
+export const VERIFICATION_WEBHOOK_RETRY_SECONDS = [60, 300, 1800, 7200, 21600, 86400] as const;
+export const VERIFICATION_WEBHOOK_SECRET_PREFIX = 'whsec_';
+
+/**
+ * Only http(s), and never a URL with credentials — a receiver's own authentication belongs in the
+ * headers they verify, not in a link that ends up in our logs and settings screen.
+ */
+export function isValidVerificationWebhookUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    if (url.username || url.password) return false;
+    return Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export type VerificationWebhookPayload = {
+  event: typeof VERIFICATION_WEBHOOK_EVENT | typeof VERIFICATION_WEBHOOK_TEST_EVENT;
+  workspaceId: string;
+  verificationId: string | null;
+  status: 'verified' | 'test';
+  /** The number WhatsApp reported on the message. Null for a test delivery. */
+  phoneNumber: string | null;
+  requestedPhoneNumber: string | null;
+  metadata: Record<string, string>;
+  createdAt: string | null;
+  expiresAt: string | null;
+  verifiedAt: string | null;
+  sentAt: string;
+};
+
+/** The JSON body a receiver gets. Kept in shared so the API and the docs agree on one shape. */
+export function verificationWebhookPayload(input: {
+  workspaceId: string;
+  verificationId?: string | null;
+  phoneNumber?: string | null;
+  requestedPhoneNumber?: string | null;
+  metadata?: Record<string, string> | null;
+  createdAt?: Date | string | null;
+  expiresAt?: Date | string | null;
+  verifiedAt?: Date | string | null;
+  test?: boolean;
+}): VerificationWebhookPayload {
+  const iso = (value: Date | string | null | undefined) =>
+    value == null ? null : typeof value === 'string' ? value : value.toISOString();
+  return {
+    event: input.test ? VERIFICATION_WEBHOOK_TEST_EVENT : VERIFICATION_WEBHOOK_EVENT,
+    workspaceId: input.workspaceId,
+    verificationId: input.verificationId ?? null,
+    status: input.test ? 'test' : 'verified',
+    phoneNumber: input.phoneNumber ?? null,
+    requestedPhoneNumber: input.requestedPhoneNumber ?? null,
+    metadata: input.metadata ?? {},
+    createdAt: iso(input.createdAt),
+    expiresAt: iso(input.expiresAt),
+    verifiedAt: iso(input.verifiedAt),
+    sentAt: new Date().toISOString(),
+  };
+}

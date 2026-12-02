@@ -663,6 +663,83 @@
   .studio-shortcuts a + a { border-inline-start: 1px solid var(--color-line); border-radius: 0; }
   .studio-doc-cover { width: calc(100% - 3rem); border: 1px solid var(--studio-edge); border-radius: 1.6rem; }
 }
+/* /guide/whatsapp-verification — a dark stage with warm paper bands, Rubik display and Noto body. */
+.vx-page {
+  font-family: 'Noto Sans Arabic', 'IBM Plex Sans Arabic', ui-sans-serif, system-ui, sans-serif;
+}
+.vx-page:lang(en) {
+  font-family: 'Instrument Sans', ui-sans-serif, system-ui, sans-serif;
+}
+.vx-page :is(h1, h2, h3, .vx-display) {
+  font-family: Rubik, 'Noto Sans Arabic', ui-sans-serif, system-ui, sans-serif;
+}
+.vx-page:lang(en) :is(h1, h2, h3, .vx-display) {
+  font-family: 'Instrument Sans', ui-sans-serif, system-ui, sans-serif;
+}
+.vx-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--color-brand);
+}
+.vx-page:lang(ar) .vx-eyebrow { letter-spacing: 0; }
+.vx-eyebrow::before {
+  content: '';
+  width: 1.75rem;
+  height: 1px;
+  background: currentColor;
+  opacity: 0.55;
+}
+/* A giant outlined chapter number, the way editorial sites set them. */
+.vx-ghost {
+  position: absolute;
+  inset-block-start: 0.5rem;
+  inset-inline-end: 1.4rem;
+  pointer-events: none;
+  user-select: none;
+  font-family: 'Instrument Sans', ui-sans-serif, system-ui, sans-serif;
+  font-size: clamp(4rem, 7vw, 6rem);
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.06em;
+  color: transparent;
+  -webkit-text-stroke: 1px rgb(255 255 255 / 0.14);
+}
+/* Warm paper band: its own token set, so every utility inside flips with it. */
+.vx-paper {
+  --color-ink: #0a2a1d;
+  --color-ink-2: #244a39;
+  --color-muted: #566f60;
+  --color-faint: #7d9385;
+  --color-line: #ddd3c1;
+  --color-line-strong: #c9bda8;
+  --color-card: #fbf7ed;
+  --color-raised: #ebe4d5;
+  --color-bg: #f4efe4;
+  --color-surface: #efe9dc;
+  --color-brand: #007a53;
+  --color-brand-strong: #006a48;
+  --color-brand-deep: #007a53;
+  --color-on-brand: #ffffff;
+  background-color: #f4efe4;
+  color: #0a2a1d;
+}
+.vx-paper .vx-ghost { -webkit-text-stroke-color: rgb(10 42 29 / 0.16); }
+.vx-paper .site-card {
+  background: linear-gradient(165deg, #fdfaf3, #f3ecdf);
+  border-color: #e0d7c6;
+  box-shadow: 0 1px 0 rgb(255 255 255 / 0.9) inset, 0 26px 54px -44px rgb(10 42 29 / 0.5);
+}
+.vx-lime { color: #d9ff72; }
+.vx-hairline {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgb(34 230 164 / 0.5), transparent);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .studio-hero::after { filter: none; opacity: .7; }
   .studio-face { transition: none; }

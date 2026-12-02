@@ -5,10 +5,13 @@ import {
   hashVerificationToken,
   listVerifications,
   loadVerificationSettings,
+  loadVerificationWebhookTargets,
+  resetPendingVerificationWebhooks,
   verificationStats,
 } from '@wa/db';
 import { verificationTokenKey } from '@wa/provider';
 import {
+  isValidVerificationWebhookUrl,
   maskVerifiedPhone,
   normalizePhone,
   ok,
@@ -16,6 +19,7 @@ import {
   VERIFICATION_STATUSES,
   verificationMessage,
   verificationPlanLimits,
+  verificationWebhookPayload,
   VERIFICATION_TTL_MAX_SEC,
   VERIFICATION_TTL_MIN_SEC,
   whatsappDeepLink,
@@ -26,6 +30,7 @@ import type { Deps } from '../deps';
 import { assertScope, requirePat } from '../lib/auth';
 import { conflict, notFound, tooMany, unavailable, unprocessable } from '../lib/errors';
 import { assertActive } from '../lib/limits';
+import { generateWebhookSecret, openWebhookSecret, sealWebhookSecret, sendVerificationWebhook } from '../lib/verification-webhook';
 
 const tags = ['Inbound verification'];
 
@@ -71,6 +76,12 @@ export function verificationRoutes({ sql, throttle, encryptionKey }: Deps): Fast
   function tokenKey() {
     if (!encryptionKey) throw unavailable('Inbound verification is not configured on this server', 'verification_unavailable');
     return verificationTokenKey(encryptionKey);
+  }
+
+  /** The master key, for sealing and opening webhook signing secrets. */
+  function masterKey() {
+    if (!encryptionKey) throw unavailable('Inbound verification is not configured on this server', 'verification_unavailable');
+    return encryptionKey;
   }
 
   async function owned(id: string, workspaceId: string) {
@@ -318,12 +329,16 @@ export function verificationRoutes({ sql, throttle, encryptionKey }: Deps): Fast
       {
         schema: {
           tags,
-          summary: 'Change the receiving number and the token lifetime',
+          summary: 'Change the receiving number, the token lifetime and the webhook',
           body: z.object({
             receiverSessionId: z.uuid().nullable().optional(),
             ttlSeconds: z.number().int().min(VERIFICATION_TTL_MIN_SEC).max(VERIFICATION_TTL_MAX_SEC).optional(),
             enabled: z.boolean().optional(),
             replyOnUnresolved: z.boolean().optional(),
+            /** Null removes the webhook; deliveries for verifications already completed are dropped. */
+            webhookUrl: z.string().trim().max(500).nullable().optional(),
+            /** Mints a new signing secret (returned once). Requires a configured URL. */
+            rotateWebhookSecret: z.boolean().optional(),
           }),
         },
       },
@@ -332,14 +347,36 @@ export function verificationRoutes({ sql, throttle, encryptionKey }: Deps): Fast
         assertScope(req, 'verification:start');
         const workspaceId = req.auth.workspaceId;
         const body = req.body;
+        const master = masterKey();
+
         if (body.receiverSessionId) {
           const [session] = await sql<{ id: string }[]>`
             select id from sessions where id = ${body.receiverSessionId} and workspace_id = ${workspaceId}`;
           if (!session) throw notFound('Session not found', 'session_not_found');
         }
+
+        const current = await loadVerificationSettings(sql, workspaceId);
+        const nextUrl = body.webhookUrl === undefined ? current.webhook.url : body.webhookUrl ? body.webhookUrl : null;
+        if (nextUrl && !isValidVerificationWebhookUrl(nextUrl)) {
+          throw unprocessable(
+            'Invalid webhook URL',
+            { webhookUrl: ['Use an http(s) URL, with no username or password in it'] },
+            { code: 'invalid_webhook_url' },
+          );
+        }
+        if (body.rotateWebhookSecret && !nextUrl) throw conflict('Add a webhook URL first', 'webhook_not_configured');
+
+        // The secret is shown once; the column keeps it sealed. A new URL gets a fresh secret (the
+        // receiver at the new address never saw the old one), and rotation replaces it.
+        const urlChanged = body.webhookUrl !== undefined && nextUrl !== current.webhook.url;
+        const newSecret = nextUrl && (body.rotateWebhookSecret || urlChanged || !current.webhook.hasSecret) ? generateWebhookSecret() : null;
+        const sealed = newSecret ? sealWebhookSecret(master, workspaceId, newSecret) : null;
+        const cleared = urlChanged && nextUrl === null;
+
         await sql`
-          insert into whatsapp_verification_settings (workspace_id, receiver_session_id, ttl_seconds, enabled, reply_on_unresolved)
-          values (${workspaceId}, ${body.receiverSessionId ?? null}, ${body.ttlSeconds ?? 900}, ${body.enabled ?? true}, ${body.replyOnUnresolved ?? true})
+          insert into whatsapp_verification_settings (workspace_id, receiver_session_id, ttl_seconds, enabled, reply_on_unresolved, webhook_url, webhook_secret)
+          values (${workspaceId}, ${body.receiverSessionId ?? null}, ${body.ttlSeconds ?? 900}, ${body.enabled ?? true},
+                  ${body.replyOnUnresolved ?? true}, ${nextUrl}, ${sealed})
           on conflict (workspace_id) do update set
             receiver_session_id = ${
               body.receiverSessionId === undefined ? sql`whatsapp_verification_settings.receiver_session_id` : body.receiverSessionId
@@ -347,8 +384,58 @@ export function verificationRoutes({ sql, throttle, encryptionKey }: Deps): Fast
             ttl_seconds = coalesce(${body.ttlSeconds ?? null}, whatsapp_verification_settings.ttl_seconds),
             enabled = coalesce(${body.enabled ?? null}, whatsapp_verification_settings.enabled),
             reply_on_unresolved = coalesce(${body.replyOnUnresolved ?? null}, whatsapp_verification_settings.reply_on_unresolved),
+            webhook_url = ${body.webhookUrl === undefined ? sql`whatsapp_verification_settings.webhook_url` : nextUrl},
+            webhook_secret = ${
+              cleared ? sql`null` : sealed !== null ? sealed : sql`whatsapp_verification_settings.webhook_secret`
+            },
+            webhook_last_status = ${urlChanged ? sql`null` : sql`whatsapp_verification_settings.webhook_last_status`},
+            webhook_last_at = ${urlChanged ? sql`null` : sql`whatsapp_verification_settings.webhook_last_at`},
+            webhook_last_error = ${urlChanged ? sql`null` : sql`whatsapp_verification_settings.webhook_last_error`},
             updated_at = now()`;
-        return ok({ settings: await loadVerificationSettings(sql, workspaceId) });
+
+        if (urlChanged) await resetPendingVerificationWebhooks(sql, workspaceId);
+
+        return ok({
+          settings: await loadVerificationSettings(sql, workspaceId),
+          ...(newSecret ? { webhookSecret: newSecret } : {}),
+        });
+      },
+    );
+
+    app.post(
+      '/v1/verification/whatsapp/webhook/test',
+      {
+        schema: {
+          tags,
+          summary: 'Send a test delivery to the configured webhook',
+          description:
+            'Posts a `whatsapp.verification.test` payload signed exactly like a real delivery, so the ' +
+            'receiver can check its signature handling before going live. The result is stored on the settings row.',
+        },
+      },
+      async (req) => {
+        requirePat(req);
+        assertScope(req, 'verification:start');
+        const workspaceId = req.auth.workspaceId;
+        const master = masterKey();
+        const target = (await loadVerificationWebhookTargets(sql, [workspaceId])).get(workspaceId);
+        if (!target?.url) throw conflict('Add a webhook URL first', 'webhook_not_configured');
+        if (!target.sealedSecret) throw conflict('The webhook has no signing secret yet', 'webhook_secret_missing');
+
+        let secret: string;
+        try {
+          secret = openWebhookSecret(master, workspaceId, target.sealedSecret);
+        } catch {
+          throw conflict('The webhook signing secret could not be read', 'webhook_secret_unreadable');
+        }
+
+        const payload = verificationWebhookPayload({ workspaceId, test: true });
+        const result = await sendVerificationWebhook({ url: target.url, secret }, payload);
+        await sql`
+          update whatsapp_verification_settings
+          set webhook_last_status = ${result.status}, webhook_last_at = now(), webhook_last_error = ${result.error}, updated_at = now()
+          where workspace_id = ${workspaceId}`;
+        return ok(result);
       },
     );
   };

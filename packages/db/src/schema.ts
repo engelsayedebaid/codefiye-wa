@@ -1098,6 +1098,14 @@ export const whatsappVerificationSettings = pgTable('whatsapp_verification_setti
   enabled: boolean().notNull().default(true),
   ttlSeconds: integer().notNull().default(900),
   replyOnUnresolved: boolean().notNull().default(true),
+  /** Where a completed verification is POSTed, when the workspace configured one. */
+  webhookUrl: text(),
+  /** AES-256-GCM sealed with `verificationWebhookKey`; the API only shows it once, at creation. */
+  webhookSecret: text(),
+  /** The last delivery attempt, for the settings screen: HTTP status, when, and what went wrong. */
+  webhookLastStatus: integer(),
+  webhookLastAt: timestamp({ withTimezone: true }),
+  webhookLastError: text(),
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 });
@@ -1133,6 +1141,12 @@ export const whatsappVerifications = pgTable(
     verifiedAt: timestamp({ withTimezone: true }),
     consumedAt: timestamp({ withTimezone: true }),
     cancelledAt: timestamp({ withTimezone: true }),
+    /** Webhook delivery: attempts so far, when the next one is due, and whether it landed. */
+    webhookAttempts: integer().notNull().default(0),
+    /** Set when the verification completes and a webhook is configured; null = nothing to send. */
+    webhookNextAt: timestamp({ withTimezone: true }),
+    webhookDeliveredAt: timestamp({ withTimezone: true }),
+    webhookLastError: text(),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
@@ -1140,6 +1154,7 @@ export const whatsappVerifications = pgTable(
     index().on(t.workspaceId, t.createdAt),
     index().on(t.workspaceId, t.status, t.expiresAt),
     index().on(t.status, t.expiresAt),
+    index().on(t.webhookNextAt),
   ],
 );
 

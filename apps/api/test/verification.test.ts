@@ -1,4 +1,5 @@
-import { apiKeys, createDb, createListener, type Db, runMigrations, sessions, type Sql, workspaces } from '@wa/db';
+import { apiKeys, consumeInboundVerification, createDb, createListener, type Db, hashVerificationToken, runMigrations, sessions, type Sql, workspaces } from '@wa/db';
+import { verificationTokenKey } from '@wa/provider';
 import pino from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app';
@@ -197,11 +198,18 @@ describe.skipIf(!url)('inbound verification (api)', () => {
   });
 
   it('throttles repeated requests for the same number', async () => {
+    // A plan whose pending cap is above the per-number window, so the number throttle is what stops it.
+    const w = await createWorkspace('verify-api-phone', 'plus', null);
     const phone = '+201088877766';
-    const codes: number[] = [];
-    for (let i = 0; i < 6; i++) codes.push((await start(ws.b.pat, { phoneNumber: phone })).statusCode);
-    expect(codes.slice(0, 5)).toEqual([201, 201, 201, 201, 201]);
-    expect(codes[5]).toBe(429);
+    try {
+      await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, { receiverSessionId: w.sessionId });
+      const codes: number[] = [];
+      for (let i = 0; i < 11; i++) codes.push((await start(w.pat, { phoneNumber: phone })).statusCode);
+      expect(codes.slice(0, 10)).toEqual(Array(10).fill(201));
+      expect(codes[10]).toBe(429);
+    } finally {
+      await sql`delete from workspaces where id = ${w.id}`;
+    }
   });
 
   it('masks numbers in the log and leaves the token out of it', async () => {
@@ -224,6 +232,68 @@ describe.skipIf(!url)('inbound verification (api)', () => {
     expect(data.limits.pending).toBeGreaterThan(0);
     expect(data.stats.verified).toBeGreaterThan(0);
     expect(data.stats.successRate).toBeGreaterThanOrEqual(0);
+  });
+
+  it('configures a signed webhook and never re-exposes its secret', async () => {
+    const w = await createWorkspace('verify-api-hook', 'pro', null);
+    try {
+      await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, { receiverSessionId: w.sessionId });
+
+      const bad = await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, { webhookUrl: 'ftp://example.com/hook' });
+      expect(bad.statusCode).toBe(422);
+      expect(bad.json().code).toBe('invalid_webhook_url');
+
+      const saved = await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, { webhookUrl: 'https://example.com/hook' });
+      expect(saved.statusCode, saved.body).toBe(200);
+      const secret = saved.json().data.webhookSecret as string;
+      expect(secret).toMatch(/^whsec_[A-Za-z0-9_-]{20,}$/);
+      expect(saved.json().data.settings.webhook).toMatchObject({ url: 'https://example.com/hook', hasSecret: true });
+
+      // Stored sealed: the plaintext secret never sits in the column.
+      const [row] = await sql<{ webhook_secret: string }[]>`
+        select webhook_secret from whatsapp_verification_settings where workspace_id = ${w.id}`;
+      expect(row!.webhook_secret).not.toContain(secret);
+
+      // Saving the same URL again keeps the secret; rotating mints a new one.
+      const again = await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, { webhookUrl: 'https://example.com/hook' });
+      expect(again.json().data.webhookSecret).toBeUndefined();
+      const rotated = await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, {
+        webhookUrl: 'https://example.com/hook',
+        rotateWebhookSecret: true,
+      });
+      expect(rotated.json().data.webhookSecret).toBeTruthy();
+      expect(rotated.json().data.webhookSecret).not.toBe(secret);
+    } finally {
+      await sql`delete from workspaces where id = ${w.id}`;
+    }
+  });
+
+  it('schedules a webhook when a verification completes', async () => {
+    const w = await createWorkspace('verify-api-hook-run', 'pro', null);
+    try {
+      await call('PATCH', '/api/v1/verification/whatsapp/settings', w.pat, {
+        receiverSessionId: w.sessionId,
+        webhookUrl: 'https://example.com/hook',
+      });
+      const res = await start(w.pat);
+      expect(res.statusCode, res.body).toBe(201);
+      const { verificationId, token } = res.json().data;
+
+      const result = await consumeInboundVerification(sql, {
+        workspaceId: w.id,
+        sessionId: w.sessionId,
+        tokenHash: hashVerificationToken(verificationTokenKey(Buffer.alloc(32, 5)), token),
+        senderPhone: '+201000000009',
+        messageId: 1,
+      });
+      expect(result.outcome).toBe('verified');
+
+      const [row] = await sql<{ webhook_next_at: Date | null }[]>`
+        select webhook_next_at from whatsapp_verifications where id = ${verificationId}`;
+      expect(row!.webhook_next_at).not.toBeNull();
+    } finally {
+      await sql`delete from workspaces where id = ${w.id}`;
+    }
   });
 
   it('does not let an OTP-only key use verification', async () => {
