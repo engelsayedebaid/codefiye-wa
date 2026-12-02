@@ -1,5 +1,6 @@
 import { and, auditLogs, eq, payments, planRequests } from '@wa/db';
 import type { PaymentDetails } from '@wa/shared';
+import { settleCouponForPaidPayment } from './coupons';
 import { applyPlan, type Tx } from './plans';
 
 type PaymentRow = typeof payments.$inferSelect;
@@ -27,11 +28,17 @@ export async function activatePaidPayment(tx: Tx, payment: PaymentRow, details: 
       months: payment.months,
       status: 'approved',
       payment: details,
-      adminNote: `${payment.provider === 'kashier' ? 'Kashier' : 'XPay'}${payment.mode === 'test' ? ' (test)' : ''}`,
+      couponId: payment.couponId,
+      couponCode: payment.couponCode,
+      couponDiscountEgp: payment.discountCents !== null ? Math.round(payment.discountCents / 100) : null,
+      adminNote: `${payment.provider === 'kashier' ? 'Kashier' : 'XPay'}${payment.mode === 'test' ? ' (test)' : ''}${payment.couponCode ? ` · Coupon ${payment.couponCode}` : ''}`,
       decidedAt: new Date(),
     })
     .returning({ id: planRequests.id });
   const { after } = await applyPlan(tx, payment.workspaceId, payment.planId, payment.months);
+  if (payment.couponId) {
+    await settleCouponForPaidPayment(tx, payment.id, request!.id);
+  }
   await tx
     .update(payments)
     .set({ status: 'paid', providerPaymentId: extra.providerPaymentId, error: null, raw: extra.raw as never, paidAt: new Date(), planRequestId: request!.id })
@@ -67,6 +74,9 @@ export async function holdPaymentForReview(tx: Tx, payment: PaymentRow, details:
       months: payment.months,
       status: 'pending',
       payment: { ...details, review: reasons } as PaymentDetails,
+      couponId: payment.couponId,
+      couponCode: payment.couponCode,
+      couponDiscountEgp: payment.discountCents !== null ? Math.round(payment.discountCents / 100) : null,
       note: `${payment.provider === 'kashier' ? 'Kashier' : 'XPay'} payment held for review`,
     })
     .returning({ id: planRequests.id });

@@ -29,6 +29,7 @@ import { z } from 'zod';
 import type { Deps } from '../deps';
 import { audit, auditIn } from '../lib/audit';
 import { requireAdmin } from '../lib/auth';
+import { settleCouponForPlanRequest } from '../lib/coupons';
 import { conflict, forbidden, notFound, unavailable, unprocessable } from '../lib/errors';
 import { getFeatures, type RuntimeFeature, setFeature } from '../lib/features';
 import { OTP_DEFAULT_TEXTS } from '../lib/otp';
@@ -584,7 +585,8 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
             owner_phone: string | null;
           })[]
         >`
-          select r.id, r.plan_id, r.status, r.months, r.payment, (r.proof is not null) as has_proof, r.note, r.admin_note, r.created_at, r.decided_at,
+          select r.id, r.plan_id, r.status, r.months, r.payment, (r.proof is not null) as has_proof,
+            r.coupon_code, r.coupon_discount_egp, r.note, r.admin_note, r.created_at, r.decided_at,
             w.id as workspace_id, w.name as workspace_name, w.plan_id as workspace_plan_id, u.email as owner_email, u.phone as owner_phone
           from plan_requests r
           join workspaces w on w.id = r.workspace_id
@@ -771,6 +773,8 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
                   planId: z.string(),
                   months: z.number(),
                   amountCents: z.number(),
+                  discountCents: z.number().nullable().optional(),
+                  couponCode: z.string().nullable().optional(),
                   refundedCents: z.number(),
                   currency: z.string(),
                   error: z.string().nullable(),
@@ -794,6 +798,8 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
             plan_id: string;
             months: number;
             amount_cents: number;
+            discount_cents: number | null;
+            coupon_code: string | null;
             refunded_cents: number;
             currency: string;
             error: string | null;
@@ -801,7 +807,7 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
             paid_at: Date | null;
           }[]
         >`
-          select p.id, p.provider, p.mode, p.status, p.workspace_id, w.name as workspace_name, p.plan_id, p.months, p.amount_cents, p.refunded_cents, p.currency, p.error, p.created_at, p.paid_at
+          select p.id, p.provider, p.mode, p.status, p.workspace_id, w.name as workspace_name, p.plan_id, p.months, p.amount_cents, p.discount_cents, p.coupon_code, p.refunded_cents, p.currency, p.error, p.created_at, p.paid_at
           from payments p join workspaces w on w.id = p.workspace_id
           where p.mode = ${req.query.mode}
           order by p.created_at desc limit ${req.query.limit}`;
@@ -815,6 +821,8 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
             planId: r.plan_id,
             months: r.months,
             amountCents: r.amount_cents,
+            discountCents: r.discount_cents,
+            couponCode: r.coupon_code,
             refundedCents: r.refunded_cents,
             currency: r.currency,
             error: r.error,
@@ -893,6 +901,8 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
           months: planRequests.months,
           payment: planRequests.payment,
           hasProof: sqlExpr<boolean>`${planRequests.proof} is not null`,
+          couponCode: planRequests.couponCode,
+          couponDiscountEgp: planRequests.couponDiscountEgp,
           note: planRequests.note,
           adminNote: planRequests.adminNote,
           createdAt: planRequests.createdAt,
@@ -920,12 +930,19 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
           const approved = await decide(tx, req.params.id, req.auth.userId, 'approved', req.body.note || null);
           const duration = req.body.months === undefined ? approved.months : req.body.months;
           const { after } = await applyPlan(tx, approved.workspaceId, approved.planId, duration);
+          await settleCouponForPlanRequest(tx, approved.id, true);
           await auditIn(tx, req, {
             action: 'plan_request.approve',
             targetType: 'plan_request',
             targetId: approved.id,
             targetLabel: after.name,
-            details: { planId: approved.planId, months: duration, paymentMethod: approved.payment?.method ?? null, expiresAt: after.planExpiresAt?.toISOString() ?? null },
+            details: {
+              planId: approved.planId,
+              months: duration,
+              paymentMethod: approved.payment?.method ?? null,
+              couponCode: approved.couponCode ?? null,
+              expiresAt: after.planExpiresAt?.toISOString() ?? null,
+            },
           });
           return approved;
         });
@@ -948,6 +965,7 @@ export function adminRoutes({ sql, db, auth, workers, encryptionKey }: Deps, opt
       async (req) => {
         const row = await db.transaction(async (tx) => {
           const rejected = await decide(tx, req.params.id, req.auth.userId, 'rejected', req.body.note || null);
+          await settleCouponForPlanRequest(tx, rejected.id, false);
           await auditIn(tx, req, { action: 'plan_request.reject', targetType: 'plan_request', targetId: rejected.id, details: { planId: rejected.planId, note: req.body.note ?? null } });
           return rejected;
         });

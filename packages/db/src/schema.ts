@@ -6,6 +6,8 @@ import type {
   AutoReplyStatus,
   AutoReplyVariables,
   BroadcastPace,
+  CouponDiscountType,
+  CouponRedemptionStatus,
   DesiredState,
   MessageDirection,
   MessageStatus,
@@ -265,6 +267,41 @@ export const userVisits = pgTable(
 export type PlanRequestStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
 
 /**
+ * Operator-created discount coupons (`LAUNCH30`, `RAMADAN50`, …). Codes are stored uppercase and
+ * unique; `discountBasis` holds an integer percent (`1..100`) or USD cents (`fixed_usd`).
+ */
+export const coupons = pgTable(
+  'coupons',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    code: text().notNull(),
+    description: text(),
+    discountType: text().$type<CouponDiscountType>().notNull(),
+    /** `1..100` when `discountType = 'percent'`; USD cents when `discountType = 'fixed_usd'`. */
+    discountBasis: integer().notNull(),
+    /** Empty array = valid on every priced plan; otherwise restricted to the listed plan IDs. */
+    allowedPlans: text().array().notNull().default(sql`'{}'::text[]`),
+    minMonths: integer().notNull().default(1),
+    maxRedemptions: integer(),
+    maxPerWorkspace: integer().default(1),
+    firstPurchaseOnly: boolean().notNull().default(false),
+    allowOnSale: boolean().notNull().default(true),
+    startsAt: timestamp({ withTimezone: true }),
+    expiresAt: timestamp({ withTimezone: true }),
+    enabled: boolean().notNull().default(true),
+    createdBy: uuid().references(() => users.id, { onDelete: 'set null' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('coupons_code_idx').on(t.code),
+    index().on(t.enabled, t.createdAt),
+    check('coupons_discount_type_check', sql`${t.discountType} in ('percent', 'fixed_usd')`),
+    check('coupons_discount_basis_check', sql`${t.discountBasis} > 0`),
+  ],
+);
+
+/**
  * A customer's request to move to a plan. Payment is collected outside the platform for now
  * (bank transfer, wallets); an admin approves the request, which activates the plan.
  */
@@ -284,6 +321,11 @@ export const planRequests = pgTable(
     /** Screenshot of the transfer, as uploaded (shrunk by the dashboard). */
     proofMimetype: text(),
     proof: bytea(),
+    /** Optional coupon applied to this request (kept denormalized so history survives coupon deletion). */
+    couponId: uuid().references(() => coupons.id, { onDelete: 'set null' }),
+    couponCode: text(),
+    couponDiscountUsdCents: integer(),
+    couponDiscountEgp: integer(),
     /** From the customer, e.g. a payment reference. */
     note: text(),
     /** From the admin, e.g. why a request was rejected. */
@@ -317,6 +359,12 @@ export const payments = pgTable(
     planId: text().notNull(),
     months: integer().notNull(),
     amountCents: integer().notNull(),
+    /** Original amount before coupon, in piastres (null when no coupon was applied). */
+    subtotalCents: integer(),
+    /** Discount granted by coupon, in piastres (null when no coupon was applied). */
+    discountCents: integer(),
+    couponId: uuid().references(() => coupons.id, { onDelete: 'set null' }),
+    couponCode: text(),
     currency: text().notNull().default('EGP'),
     status: text().$type<OnlinePaymentStatus>().notNull().default('pending'),
     /**
@@ -347,6 +395,45 @@ export const payments = pgTable(
     index().on(t.providerPaymentId),
     check('payments_status_check', sql`${t.status} in ('pending', 'paid', 'failed', 'review', 'refunded')`),
     check('payments_mode_check', sql`${t.mode} in ('test', 'live')`),
+  ],
+);
+
+/**
+ * Tracks each coupon reservation and confirmed redemption. Online checkouts reserve a slot for up to
+ * 25 minutes (`expiresAt`) and turn `redeemed` once settled; manual requests hold `reserved` until
+ * approved (`redeemed`) or rejected/cancelled (`released`).
+ */
+export const couponRedemptions = pgTable(
+  'coupon_redemptions',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    couponId: uuid()
+      .notNull()
+      .references(() => coupons.id, { onDelete: 'cascade' }),
+    workspaceId: uuid()
+      .notNull()
+      .references(() => workspaces.id, { onDelete: 'cascade' }),
+    userId: uuid().references(() => users.id, { onDelete: 'set null' }),
+    planId: text().notNull(),
+    months: integer().notNull(),
+    subtotalUsdCents: integer().notNull(),
+    discountUsdCents: integer().notNull(),
+    subtotalEgp: integer(),
+    discountEgp: integer(),
+    finalEgp: integer(),
+    status: text().$type<CouponRedemptionStatus>().notNull().default('reserved'),
+    paymentId: uuid().references(() => payments.id, { onDelete: 'set null' }),
+    planRequestId: uuid().references(() => planRequests.id, { onDelete: 'set null' }),
+    expiresAt: timestamp({ withTimezone: true }),
+    redeemedAt: timestamp({ withTimezone: true }),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index().on(t.couponId, t.status),
+    index().on(t.workspaceId, t.couponId),
+    uniqueIndex().on(t.paymentId),
+    uniqueIndex().on(t.planRequestId),
+    check('coupon_redemptions_status_check', sql`${t.status} in ('reserved', 'redeemed', 'released')`),
   ],
 );
 
@@ -602,6 +689,8 @@ export type PhoneVerification = typeof phoneVerifications.$inferSelect;
 export type Workspace = typeof workspaces.$inferSelect;
 export type PlanRequest = typeof planRequests.$inferSelect;
 export type Payment = typeof payments.$inferSelect;
+export type Coupon = typeof coupons.$inferSelect;
+export type CouponRedemption = typeof couponRedemptions.$inferSelect;
 export type MessageTemplate = typeof messageTemplates.$inferSelect;
 export type Session = typeof sessions.$inferSelect;
 export type ApiKey = typeof apiKeys.$inferSelect;

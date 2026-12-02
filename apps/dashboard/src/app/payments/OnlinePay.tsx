@@ -17,6 +17,7 @@ import {
   Smartphone,
   User,
   Wallet,
+  Wifi,
 } from '../../icons';
 import { type FormEvent, type ReactNode, useEffect, useId, useState } from 'react';
 import { api, ApiRequestError, errorMessage } from '../../api';
@@ -53,14 +54,24 @@ export function BrandGlyph({ method, size = 'md' }: { method: KashierMethod; siz
 function MethodTileMark({ method, active }: { method: KashierMethod; active: boolean }) {
   const b = BRAND[method];
   if (b.textMark) {
-    return <span className={cx('text-base leading-none font-extrabold tracking-tight', b.textColor)}>{b.textMark}</span>;
+    return (
+      <span
+        className={cx(
+          'flex size-10 shrink-0 items-center justify-center rounded-xl border text-xs leading-none font-extrabold tracking-tight transition-colors',
+          active ? 'border-brand/30 bg-brand/12' : 'border-line bg-raised/50',
+          b.textColor,
+        )}
+      >
+        {b.textMark}
+      </span>
+    );
   }
   const Icon = b.icon ?? CreditCard;
   return (
     <span
       className={cx(
-        'flex size-8 items-center justify-center rounded-lg transition-colors',
-        active ? 'bg-brand/15 text-brand' : 'bg-ink/[0.04] text-ink-2',
+        'flex size-10 shrink-0 items-center justify-center rounded-xl transition-colors',
+        active ? 'bg-brand text-on-brand shadow-xs' : 'bg-ink/[0.045] text-ink-2',
       )}
     >
       <Icon className="size-5" />
@@ -68,12 +79,19 @@ function MethodTileMark({ method, active }: { method: KashierMethod; active: boo
   );
 }
 
-/** Single payment method option card with keyboard radio accessibility and clear selected state. */
+/** Single payment method option card with horizontal fintech layout, subtitle hint, and selected indicator. */
 function MethodTile({ method, active, onPick, name, disabled }: { method: KashierMethod; active: boolean; onPick: () => void; name: string; disabled: boolean }) {
   const { t } = useI18n();
   const x = t.admin.payments.kashier;
   const o = t.subscription.payment.online;
   const label = method === 'card' ? o.card.title : x.methodNames[method];
+  const hint =
+    method === 'card'
+      ? o.card.hints.card
+      : method === 'wallet'
+        ? o.wallet.networks
+        : o.card.hints[method];
+
   return (
     <label className={cx('relative min-w-0', disabled ? 'cursor-not-allowed' : 'cursor-pointer')}>
       <input type="radio" name={name} value={method} checked={active} onChange={onPick} disabled={disabled} className="peer sr-only" />
@@ -85,17 +103,21 @@ function MethodTile({ method, active, onPick, name, disabled }: { method: Kashie
           disabled && !active && 'opacity-55',
         )}
       >
-        {active && (
-          <span
-            aria-hidden="true"
-            className="animate-scale-in absolute start-2.5 top-2.5 flex size-5 items-center justify-center rounded-full bg-brand text-on-brand shadow-xs"
-          >
-            <Check className="size-3" strokeWidth={3} />
-          </span>
-        )}
         <MethodTileMark method={method} active={active} />
-        <span className={cx('block text-xs leading-snug font-semibold sm:text-[13px]', active ? 'text-brand' : 'text-ink')}>
-          {label}
+        <span className="min-w-0 flex-1">
+          <span className={cx('block truncate text-xs leading-snug font-bold sm:text-sm', active ? 'text-brand' : 'text-ink')}>
+            {label}
+          </span>
+          <span className="mt-0.5 block truncate text-[11px] text-muted">{hint}</span>
+        </span>
+        <span
+          aria-hidden="true"
+          className={cx(
+            'flex size-5 shrink-0 items-center justify-center rounded-full border transition-all',
+            active ? 'animate-scale-in border-brand bg-brand text-on-brand shadow-xs' : 'border-line-strong bg-transparent',
+          )}
+        >
+          {active && <Check className="size-3" strokeWidth={3} />}
         </span>
       </span>
     </label>
@@ -118,12 +140,12 @@ export function PaymentMethodSelector({
   const o = t.subscription.payment.online;
   const groupName = useId();
   return (
-    <fieldset className="min-w-0 space-y-3">
+    <fieldset className="min-w-0 space-y-2.5">
       <legend className="text-sm font-bold text-ink">{o.chooseMethod}</legend>
       <div
         className={cx(
-          'grid grid-cols-2 gap-2.5 sm:gap-3',
-          methods.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-4',
+          'grid grid-cols-1 gap-2.5',
+          methods.length === 2 ? 'sm:grid-cols-2' : methods.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2',
         )}
       >
         {methods.map((m) => (
@@ -191,6 +213,12 @@ const luhn = (digits: string) => {
   return digits.length >= 13 && digits.length <= 19 && sum % 10 === 0;
 };
 const groupCard = (digits: string) => digits.replace(/(\d{4})(?=\d)/g, '$1 ');
+/** Formats live virtual card display with bullets for untyped digits. */
+const previewCardDigits = (digits: string) => {
+  const padded = digits.padEnd(16, '•').slice(0, Math.max(16, digits.length));
+  return padded.replace(/(.{4})(?=.)/g, '$1 ');
+};
+
 /** Where Kashier's checkout and 3-D Secure pages post from. */
 const KASHIER_ORIGIN = /^https:\/\/([a-z0-9-]+\.)*kashier\.io$/;
 /** 3-D Secure ends with Kashier's `merchantStoreRedirect` message, or any redirection of its frame to our return link. */
@@ -220,6 +248,57 @@ type DirectAnswer = {
   message?: string;
 };
 
+/** Live metallic mini bank card preview that reacts to typed card brand, digits, name, and expiry. */
+function VirtualCardPreview({
+  brand,
+  digits,
+  name,
+  expiry,
+}: {
+  brand: CardBrand;
+  digits: string;
+  name: string;
+  expiry: string;
+}) {
+  const { t } = useI18n();
+  const o = t.subscription.payment.online;
+  return (
+    <div aria-hidden="true" data-brand={brand ?? undefined} className="checkout-virtual-card select-none">
+      {/* Subtle light diagonal sheen */}
+      <div className="pointer-events-none absolute -end-12 -top-12 size-36 rounded-full bg-white/[0.07] blur-2xl" />
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          {/* Metallic EMV chip */}
+          <span className="inline-flex h-6 w-8 items-center justify-center rounded-md border border-amber-200/35 bg-gradient-to-br from-amber-200/85 via-amber-300/65 to-amber-500/70 shadow-inner">
+            <span className="h-3.5 w-5 rounded-[3px] border border-amber-900/25" />
+          </span>
+          <Wifi className="size-3.5 rotate-90 text-white/55" />
+        </div>
+        <CardMarks activeBrand={brand} />
+      </div>
+
+      <p dir="ltr" className="mt-4 font-mono text-base font-semibold tracking-[0.16em] text-white/95 tabular-nums sm:text-[17px]">
+        {previewCardDigits(digits)}
+      </p>
+
+      <div className="mt-3.5 flex items-end justify-between gap-4 border-t border-white/10 pt-2.5 text-[11px]">
+        <div className="min-w-0 flex-1">
+          <span className="block text-[9.5px] tracking-wider text-white/50 uppercase">{o.cardPreviewHolder}</span>
+          <span dir="ltr" className="mt-0.5 block truncate font-mono text-xs font-medium tracking-wider text-white/90 uppercase">
+            {name.trim() || 'YOUR NAME'}
+          </span>
+        </div>
+        <div className="shrink-0 text-end">
+          <span className="block text-[9.5px] tracking-wider text-white/50 uppercase">{o.cardPreviewExpires}</span>
+          <span dir="ltr" className="mt-0.5 block font-mono text-xs font-medium tracking-wider text-white/90 tabular-nums">
+            {expiry.trim() || 'MM / YY'}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /**
  * The card form. The card details go from this browser straight to Kashier's Direct API with the order
  * our server signed (`POST /api/payments/kashier/card`); they never pass through our servers. 3-D Secure
@@ -229,6 +308,7 @@ type DirectAnswer = {
 export function CardPanel({
   planId,
   months,
+  couponCode,
   amountLabel,
   test,
   onNeedsPhone,
@@ -238,6 +318,7 @@ export function CardPanel({
 }: {
   planId: string;
   months: number;
+  couponCode?: string | null;
   amountLabel: string;
   test: boolean;
   onNeedsPhone: () => void;
@@ -310,7 +391,11 @@ export function CardPanel({
     setProblem(null);
     let signed: { payment: OnlinePayment; order: SignedOrder };
     try {
-      signed = await api<{ payment: OnlinePayment; order: SignedOrder }>('/api/payments/kashier/card', { method: 'POST', body: { planId, months }, timeoutMs: 30_000 });
+      signed = await api<{ payment: OnlinePayment; order: SignedOrder }>('/api/payments/kashier/card', {
+        method: 'POST',
+        body: { planId, months, ...(couponCode ? { couponCode } : {}) },
+        timeoutMs: 30_000,
+      });
     } catch (err) {
       setBusy(false);
       if (err instanceof ApiRequestError && err.code === 'phone_unverified') return onNeedsPhone();
@@ -396,11 +481,13 @@ export function CardPanel({
       <div className="checkout-form-well space-y-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-ink sm:text-base">{c.sectionTitle}</h3>
-          <span className="inline-flex items-center gap-1 text-xs text-muted">
-            <Lock className="size-3.5 text-[var(--co-accent-ink)]" />
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-2.5 py-0.5 text-[11px] font-medium text-muted">
+            <Lock className="size-3 text-[var(--co-accent-ink)]" />
             {o.trust.ssl}
           </span>
         </div>
+
+        <VirtualCardPreview brand={brand} digits={digits} name={name} expiry={expiry} />
 
         {/* Card number */}
         <label className="grid gap-1.5">
@@ -555,6 +642,7 @@ export function FramePanel({
   method,
   planId,
   months,
+  couponCode,
   amountLabel,
   onNeedsPhone,
   onOpened,
@@ -563,6 +651,7 @@ export function FramePanel({
   method: Exclude<KashierMethod, 'card' | 'wallet'>;
   planId: string;
   months: number;
+  couponCode?: string | null;
   amountLabel: string;
   onNeedsPhone: () => void;
   onOpened: (c: OpenedCheckout) => void;
@@ -572,7 +661,12 @@ export function FramePanel({
   const o = t.subscription.payment.online;
   const x = t.admin.payments.kashier;
   const open = useMutation({
-    mutationFn: () => api<OpenedCheckout>('/api/payments/kashier', { method: 'POST', body: { planId, months, locale: lang, method }, timeoutMs: 30_000 }),
+    mutationFn: () =>
+      api<OpenedCheckout>('/api/payments/kashier', {
+        method: 'POST',
+        body: { planId, months, locale: lang, method, ...(couponCode ? { couponCode } : {}) },
+        timeoutMs: 30_000,
+      }),
     onSuccess: onOpened,
     onError: (err) => {
       if (err instanceof ApiRequestError && err.code === 'phone_unverified') onNeedsPhone();
@@ -619,6 +713,7 @@ export function OnlinePaymentPanel({
   methods,
   planId,
   months,
+  couponCode,
   amountLabel,
   test,
   onNeedsPhone,
@@ -629,6 +724,7 @@ export function OnlinePaymentPanel({
   methods: KashierMethod[];
   planId: string;
   months: number;
+  couponCode?: string | null;
   amountLabel: string;
   test: boolean;
   onNeedsPhone: () => void;
@@ -642,7 +738,12 @@ export function OnlinePaymentPanel({
   const active = picked && methods.includes(picked) ? picked : methods[0] ?? null;
   const [paymentLocked, setPaymentLocked] = useState(false);
   const fallback = useMutation({
-    mutationFn: () => api<OpenedCheckout>('/api/payments/kashier', { method: 'POST', body: { planId, months, locale: lang, method: 'card' }, timeoutMs: 30_000 }),
+    mutationFn: () =>
+      api<OpenedCheckout>('/api/payments/kashier', {
+        method: 'POST',
+        body: { planId, months, locale: lang, method: 'card', ...(couponCode ? { couponCode } : {}) },
+        timeoutMs: 30_000,
+      }),
     onSuccess: onOpened,
     onError: (err) => {
       if (err instanceof ApiRequestError && err.code === 'phone_unverified') onNeedsPhone();
@@ -672,11 +773,39 @@ export function OnlinePaymentPanel({
         <section key={active} aria-label={o.paymentDetails} className="animate-fade-up">
           <fieldset disabled={fallback.isPending} className="min-w-0">
             {active === 'card' ? (
-              <CardPanel planId={planId} months={months} amountLabel={amountLabel} test={test} onNeedsPhone={onNeedsPhone} onDone={onDone} onFallback={() => fallback.mutate()} onLockedChange={setPaymentLocked} />
+              <CardPanel
+                planId={planId}
+                months={months}
+                couponCode={couponCode}
+                amountLabel={amountLabel}
+                test={test}
+                onNeedsPhone={onNeedsPhone}
+                onDone={onDone}
+                onFallback={() => fallback.mutate()}
+                onLockedChange={setPaymentLocked}
+              />
             ) : active === 'wallet' ? (
-              <WalletPanel planId={planId} months={months} amountLabel={amountLabel} test={test} onNeedsPhone={onNeedsPhone} onDone={onDone} onLockedChange={setPaymentLocked} />
+              <WalletPanel
+                planId={planId}
+                months={months}
+                couponCode={couponCode}
+                amountLabel={amountLabel}
+                test={test}
+                onNeedsPhone={onNeedsPhone}
+                onDone={onDone}
+                onLockedChange={setPaymentLocked}
+              />
             ) : (
-              <FramePanel method={active} planId={planId} months={months} amountLabel={amountLabel} onNeedsPhone={onNeedsPhone} onOpened={onOpened} onLockedChange={setPaymentLocked} />
+              <FramePanel
+                method={active}
+                planId={planId}
+                months={months}
+                couponCode={couponCode}
+                amountLabel={amountLabel}
+                onNeedsPhone={onNeedsPhone}
+                onOpened={onOpened}
+                onLockedChange={setPaymentLocked}
+              />
             )}
           </fieldset>
           {fallback.isPending && <p role="status" className="mt-3 text-sm text-muted">{o.opening}</p>}

@@ -23,6 +23,8 @@ export type PlanRequest = {
   payment: PaymentDetails | null;
   /** A transfer screenshot is attached (admins open it from `/api/admin/plan-requests/:id/proof`). */
   hasProof: boolean;
+  couponCode?: string | null;
+  couponDiscountEgp?: number | null;
   note: string | null;
   adminNote: string | null;
   createdAt: string;

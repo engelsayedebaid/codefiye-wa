@@ -6,6 +6,8 @@ export * from './whatsapp-formatter';
 export * from './constants';
 export * from './contracts';
 export * from './currency';
+export * from './coupons';
+export * from './coupons-schema';
 export * from './events';
 export * from './jid';
 export * from './messages';

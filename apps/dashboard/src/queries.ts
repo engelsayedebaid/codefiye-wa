@@ -65,6 +65,8 @@ export const qk = {
     audit: (page: number) => ['admin', 'audit', page] as const,
     otpText: ['admin', 'otp-text'] as const,
     kashier: ['admin', 'kashier'] as const,
+    coupons: ['admin', 'coupons'] as const,
+    couponRedemptions: (id: string) => ['admin', 'coupons', id, 'redemptions'] as const,
     onlinePayments: (mode: string) => ['admin', 'payments', mode] as const,
     broadcasts: ['admin', 'broadcasts'] as const,
     broadcast: (id: string) => ['admin', 'broadcasts', id] as const,

@@ -12,6 +12,7 @@
     "./broadcasts": "./src/broadcasts.ts",
     "./constants": "./src/constants.ts",
     "./currency": "./src/currency.ts",
+    "./coupons": "./src/coupons.ts",
     "./name-suggestions": "./src/name-suggestions.ts",
     "./payments": "./src/payments.ts",
     "./kashier": "./src/kashier.ts",

@@ -18,6 +18,8 @@ type AdminOnlinePayment = {
   planId: string;
   months: number;
   amountCents: number;
+  discountCents?: number | null;
+  couponCode?: string | null;
   refundedCents: number;
   currency: string;
   error: string | null;
@@ -97,6 +99,7 @@ export function OnlinePaymentsCard() {
               </div>
               <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
                 <Badge tone="neutral">{row.provider === 'kashier' ? pay.providers.kashier : pay.providers.xpay}</Badge>
+                {row.couponCode && <Badge tone="good">{t.admin.coupons.badge(row.couponCode)}</Badge>}
                 {row.mode === 'test' && <Badge tone="warning">{x.modes.test}</Badge>}
                 <Badge tone={TONES[row.status]}>{pay.status[row.status]}</Badge>
               </div>

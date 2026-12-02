@@ -16,6 +16,7 @@ import {
   type KashierSettingsInput,
   type PaymentDetails,
 } from '@wa/shared';
+import { releaseCouponForPayment } from './coupons';
 import { activatePaidPayment, holdPaymentForReview } from './online-payments';
 import type { Tx } from './plans';
 
@@ -830,6 +831,7 @@ async function settlePaid(tx: Tx, payment: typeof payments.$inferSelect, details
       .update(payments)
       .set({ status: reasons.length > 0 ? 'review' : 'paid', providerPaymentId: extra.providerPaymentId, error: reasons.length > 0 ? reasons.join(',') : null, raw: extra.raw as never, paidAt: reasons.length > 0 ? null : new Date() })
       .where(eq(payments.id, payment.id));
+    if (payment.couponId) await releaseCouponForPayment(tx, payment.id);
     await tx.insert(auditLogs).values({
       action: 'payment.test_paid',
       targetType: 'payment',

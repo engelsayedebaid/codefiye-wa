@@ -145,4 +145,30 @@ describe('checkout redesign components', () => {
     );
     expect(html).toContain('data-disabled="true"');
   });
+
+  it('renders applied coupon discount breakdown inside SubscriptionSummary', () => {
+    const html = renderWithProviders(
+      createElement(SubscriptionSummary, {
+        plan: PRO_PLAN,
+        months: 1,
+        egpPerUsd: 50,
+        coupon: {
+          code: 'LAUNCH30',
+          discountType: 'percent',
+          discountValue: 30,
+          subtotalUsd: 8.25,
+          discountUsd: 2.48,
+          finalUsd: 5.77,
+          subtotalEgp: 413,
+          discountEgp: 124,
+          finalEgp: 289,
+          effectivePercent: 30,
+          free: false,
+        },
+      }),
+    );
+    expect(html).toContain('كوبون الخصم (LAUNCH30)');
+    expect(html).toContain('- 124 ج.م');
+    expect(html).toContain('289 ج.م');
+  });
 });

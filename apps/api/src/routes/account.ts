@@ -25,6 +25,8 @@ import { z } from 'zod';
 import type { Deps } from '../deps';
 import { recordEvent } from '../lib/activity';
 import { clearSessionCookie, CONSOLE_TTL_SEC, requirePat, SESSION_COOKIE, setSessionCookie, suspendedError } from '../lib/auth';
+import { evaluateCouponSql, insertRequestCouponReservation } from '../lib/coupons';
+import { getEgpQuote } from '../lib/currency';
 import { ApiError, badRequest, conflict, forbidden, notFound, tooMany, unprocessable } from '../lib/errors';
 import { getFeatures } from '../lib/features';
 import { generateKey, hashKey } from '../lib/keys';
@@ -144,6 +146,8 @@ export const planRequestDto = z.object({
   payment: paymentDetailsDto.nullable(),
   /** A transfer screenshot is attached (admins fetch it from `/api/admin/plan-requests/:id/proof`). */
   hasProof: z.boolean(),
+  couponCode: z.string().nullable().optional(),
+  couponDiscountEgp: z.number().nullable().optional(),
   note: z.string().nullable(),
   adminNote: z.string().nullable(),
   createdAt: z.string(),
@@ -151,7 +155,8 @@ export const planRequestDto = z.object({
 });
 
 /** Columns of a request without the screenshot bytes (`has_proof` says whether there is one). */
-export const PLAN_REQUEST_COLUMNS = 'id, plan_id, status, months, payment, (proof is not null) as has_proof, note, admin_note, created_at, decided_at';
+export const PLAN_REQUEST_COLUMNS =
+  'id, plan_id, status, months, payment, (proof is not null) as has_proof, coupon_code, coupon_discount_egp, note, admin_note, created_at, decided_at';
 
 export type PlanRequestRow = {
   id: string;
@@ -160,6 +165,8 @@ export type PlanRequestRow = {
   months: number;
   payment: PaymentDetails | null;
   has_proof: boolean;
+  coupon_code: string | null;
+  coupon_discount_egp: number | null;
   note: string | null;
   admin_note: string | null;
   created_at: Date;
@@ -173,6 +180,8 @@ export const toPlanRequestDto = (r: {
   months: number;
   payment: PaymentDetails | null;
   hasProof: boolean;
+  couponCode?: string | null;
+  couponDiscountEgp?: number | null;
   note: string | null;
   adminNote: string | null;
   createdAt: Date;
@@ -184,6 +193,8 @@ export const toPlanRequestDto = (r: {
   months: r.months,
   payment: r.payment,
   hasProof: r.hasProof,
+  couponCode: r.couponCode ?? null,
+  couponDiscountEgp: r.couponDiscountEgp ?? null,
   note: r.note,
   adminNote: r.adminNote,
   createdAt: r.createdAt.toISOString(),
@@ -197,6 +208,8 @@ export const planRequestRowDto = (r: PlanRequestRow) =>
     months: r.months,
     payment: r.payment,
     hasProof: r.has_proof,
+    couponCode: r.coupon_code,
+    couponDiscountEgp: r.coupon_discount_egp,
     note: r.note,
     adminNote: r.admin_note,
     createdAt: r.created_at,
@@ -1372,6 +1385,7 @@ export function accountRoutes(deps: Deps): FastifyPluginAsyncZod {
             months: paymentMonthsSchema.default(1),
             payment: paymentDetailsSchema.optional(),
             proof: proofSchema.optional(),
+            couponCode: z.string().trim().max(40).optional(),
             note: z.string().trim().max(500).optional(),
           }),
           response: { 201: successSchema(planRequestDto) },
@@ -1383,15 +1397,35 @@ export function accountRoutes(deps: Deps): FastifyPluginAsyncZod {
           throw forbidden('Verify your phone number before requesting a plan', 'phone_unverified');
         }
         const { planId, months, payment, note } = req.body;
-        const [settings, pricing, online] = await Promise.all([getPaymentSettings(sql), getPlanPricing(sql), getKashierPublicConfig(sql, deps.encryptionKey, { isAdmin: req.auth.isAdmin, userId: req.auth.userId })]);
+        const trimmedCoupon = req.body.couponCode?.trim() || '';
+        const [settings, pricing, online, egpQuote] = await Promise.all([
+          getPaymentSettings(sql),
+          getPlanPricing(sql),
+          getKashierPublicConfig(sql, deps.encryptionKey, { isAdmin: req.auth.isAdmin, userId: req.auth.userId }),
+          getEgpQuote(sql, (err) => req.log.warn({ err }, 'exchange rates refresh failed')),
+        ]);
         const accepted = enabledPaymentMethods(settings);
-        const price = listedPriceUsd(planId, pricing);
+        const basePrice = listedPriceUsd(planId, pricing);
+        let precheckFree = false;
+        if (trimmedCoupon) {
+          const pre = await evaluateCouponSql(sql, {
+            rawCode: trimmedCoupon,
+            workspaceId: req.auth.workspaceId,
+            planId,
+            months,
+            pricing,
+            egpPerUsd: egpQuote.effective,
+            lock: false,
+          });
+          precheckFree = pre.quote.free;
+        }
+        const effectivePayablePrice = precheckFree ? 0 : basePrice;
         // While Kashier takes payments for this account, priced plans are paid online (POST /api/payments/kashier); the manual request is the fallback otherwise.
-        if (online.enabled && price !== null && price > 0) {
+        if (online.enabled && effectivePayablePrice !== null && effectivePayablePrice > 0) {
           throw unprocessable('Pay for this plan online', { payment: ['Pay online with Kashier'] }, { code: 'pay_online' });
         }
         // Payment is expected when the plan costs money and there is a way to pay. A 100% discount and custom-priced plans need no transfer.
-        if (price !== null && price > 0 && accepted.length > 0) {
+        if (effectivePayablePrice !== null && effectivePayablePrice > 0 && accepted.length > 0) {
           if (!payment) throw unprocessable('Choose how you paid', { payment: ['Pick a payment method'] });
           if (!accepted.includes(payment.method)) throw unprocessable('This payment method is not accepted', { payment: ['Pick an accepted payment method'] });
           if (!req.body.proof) throw unprocessable('Attach a screenshot of the transfer', { proof: ['Attach a screenshot'] });
@@ -1412,11 +1446,54 @@ export function accountRoutes(deps: Deps): FastifyPluginAsyncZod {
             if (pending?.plan_id === planId) {
               throw conflict('You already have a pending request for this plan', 'duplicate_request');
             }
-            if (pending) await tx`update plan_requests set status = 'cancelled', decided_at = now() where id = ${pending.id}`;
+            if (pending) {
+              await tx`update plan_requests set status = 'cancelled', decided_at = now() where id = ${pending.id}`;
+              await tx`update coupon_redemptions set status = 'released' where plan_request_id = ${pending.id} and status = 'reserved'`;
+            }
+
+            let couponId: string | null = null;
+            let couponCode: string | null = null;
+            let discountUsdCents: number | null = null;
+            let discountEgp: number | null = null;
+            let evaluatedQuote: Awaited<ReturnType<typeof evaluateCouponSql>>['quote'] | null = null;
+            if (trimmedCoupon) {
+              const ev = await evaluateCouponSql(tx, {
+                rawCode: trimmedCoupon,
+                workspaceId: ws,
+                planId,
+                months,
+                pricing,
+                egpPerUsd: egpQuote.effective,
+                lock: true,
+              });
+              couponId = ev.coupon.id;
+              couponCode = ev.coupon.code;
+              discountUsdCents = Math.round(ev.quote.discountUsd * 100);
+              discountEgp = ev.quote.discountEgp;
+              evaluatedQuote = ev.quote;
+            }
+
             const [row] = await tx<PlanRequestRow[]>`
-              insert into plan_requests (workspace_id, plan_id, months, payment, proof_mimetype, proof, note)
-              values (${ws}, ${planId}, ${months}, ${payment ? sql.json(payment) : null}, ${proofMimetype}, ${proof}, ${note || null})
+              insert into plan_requests (
+                workspace_id, plan_id, months, payment, proof_mimetype, proof,
+                coupon_id, coupon_code, coupon_discount_usd_cents, coupon_discount_egp, note
+              )
+              values (
+                ${ws}, ${planId}, ${months}, ${payment ? sql.json(payment) : null}, ${proofMimetype}, ${proof},
+                ${couponId}, ${couponCode}, ${discountUsdCents}, ${discountEgp}, ${note || null}
+              )
               returning ${sql.unsafe(PLAN_REQUEST_COLUMNS)}`;
+            if (couponId && evaluatedQuote) {
+              await insertRequestCouponReservation(tx, {
+                couponId,
+                workspaceId: ws,
+                userId: req.auth.userId,
+                planId,
+                months,
+                quote: evaluatedQuote,
+                planRequestId: row!.id,
+              });
+            }
             return row!;
           })
           .catch((err) => {
@@ -1445,6 +1522,7 @@ export function accountRoutes(deps: Deps): FastifyPluginAsyncZod {
           where id = ${req.params.id} and workspace_id = ${req.auth.workspaceId} and status = 'pending'
           returning ${sql.unsafe(PLAN_REQUEST_COLUMNS)}`;
         if (!row) throw notFound('No pending request with this id');
+        await sql`update coupon_redemptions set status = 'released' where plan_request_id = ${row.id} and status = 'reserved'`;
         return ok(planRequestRowDto(row));
       },
     );

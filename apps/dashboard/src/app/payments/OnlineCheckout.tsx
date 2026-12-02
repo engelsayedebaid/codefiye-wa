@@ -19,6 +19,9 @@ export type OnlinePayment = {
   planId: string;
   months: number;
   amountCents: number;
+  subtotalCents?: number | null;
+  discountCents?: number | null;
+  couponCode?: string | null;
   currency: string;
   error: string | null;
   createdAt: string;
@@ -327,6 +330,7 @@ const MOBILE = /^01[0125]\d{8}$/;
 export function WalletPanel({
   planId,
   months,
+  couponCode,
   amountLabel,
   test,
   onNeedsPhone,
@@ -335,6 +339,7 @@ export function WalletPanel({
 }: {
   planId: string;
   months: number;
+  couponCode?: string | null;
   amountLabel: string;
   test: boolean;
   onNeedsPhone: () => void;
@@ -353,7 +358,12 @@ export function WalletPanel({
   const valid = MOBILE.test(digits);
 
   const send = useMutation({
-    mutationFn: () => api<{ payment: OnlinePayment }>('/api/payments/kashier/wallet', { method: 'POST', body: { planId, months, mobile: digits }, timeoutMs: 30_000 }),
+    mutationFn: () =>
+      api<{ payment: OnlinePayment }>('/api/payments/kashier/wallet', {
+        method: 'POST',
+        body: { planId, months, mobile: digits, ...(couponCode ? { couponCode } : {}) },
+        timeoutMs: 30_000,
+      }),
     onSuccess: ({ payment }) => {
       setPayment(payment);
     },

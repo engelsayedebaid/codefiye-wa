@@ -33,6 +33,7 @@ import { autoReplyRoutes } from './routes/auto-reply';
 import { broadcastRoutes } from './routes/broadcasts';
 import { adLibraryRoutes } from './routes/ad-library';
 import { chatRoutes } from './routes/chats';
+import { couponRoutes } from './routes/coupons';
 import { eventRoutes } from './routes/events';
 import { keyRoutes } from './routes/keys';
 import { messageRoutes } from './routes/messages';
@@ -315,6 +316,7 @@ export async function buildApp(deps: Deps, options: AppOptions) {
       await api.register(eventRoutes(deps));
       await api.register(accountRoutes(deps));
       await api.register(paymentRoutes(deps, { publicUrl: options.publicUrl, corsOrigins: options.corsOrigins }));
+      await api.register(couponRoutes(deps));
       await api.register(planPricingRoutes(deps));
       await api.register(siteRoutes(deps));
       await api.register(activityRoutes(deps));

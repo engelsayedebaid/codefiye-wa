@@ -18,6 +18,7 @@ import {
   Search,
   ShieldCheck,
   Smartphone,
+  Ticket,
   Users,
   ZoomIn,
 } from '../icons';
@@ -32,6 +33,7 @@ import { qk } from '../queries';
 import { navigate, useQuery as useSearchParams } from '../router';
 import { ActivityLog, ActivityUsers, AdminOverview, type Period, PeriodPicker, PERIODS, useActivitySummary } from './AdminActivity';
 import { PlanPricingSettings } from './AdminPricing';
+import { AdminCoupons } from './AdminCoupons';
 import { KashierSettingsCard, useKashierLive } from './AdminKashier';
 import { OnlinePaymentsCard } from './AdminOnlinePayments';
 import { SiteContactCard, SiteSettingsCard } from './AdminSite';
@@ -90,7 +92,7 @@ const DURATIONS = [1, 3, 6, 12, null] as const;
 type Duration = (typeof DURATIONS)[number];
 const PAGE_SIZE = 25;
 
-type Tab = 'overview' | 'activity' | 'logs' | 'requests' | 'users' | 'payments' | 'pricing' | 'messages' | 'site' | 'audit';
+type Tab = 'overview' | 'activity' | 'logs' | 'requests' | 'users' | 'payments' | 'pricing' | 'coupons' | 'messages' | 'site' | 'audit';
 type NavGroup = 'insights' | 'customers' | 'settings' | 'security';
 const NAV: { group: NavGroup; items: { id: Tab; icon: typeof Users }[] }[] = [
   {
@@ -113,6 +115,7 @@ const NAV: { group: NavGroup; items: { id: Tab; icon: typeof Users }[] }[] = [
     items: [
       { id: 'payments', icon: CreditCard },
       { id: 'pricing', icon: BadgePercent },
+      { id: 'coupons', icon: Ticket },
       { id: 'messages', icon: MessageSquareText },
       { id: 'site', icon: MonitorPlay },
     ],
@@ -262,7 +265,8 @@ function RequestCard({ req, index, egpPerUsd, onProof, onReject }: { req: AdminR
     onSettled: refresh,
   });
   const plan = getPlan(req.planId);
-  const expected = planPriceEgp(listedPriceUsd(req.planId, pricing.data ?? DEFAULT_PLAN_PRICING), req.months, egpPerUsd);
+  const baseExpected = planPriceEgp(listedPriceUsd(req.planId, pricing.data ?? DEFAULT_PLAN_PRICING), req.months, egpPerUsd);
+  const expected = baseExpected !== null ? Math.max(0, baseExpected - (req.couponDiscountEgp ?? 0)) : null;
   const pending = req.status === 'pending';
   const look = req.payment ? METHOD_LOOK[req.payment.method] : null;
 
@@ -274,6 +278,7 @@ function RequestCard({ req, index, egpPerUsd, onProof, onReject }: { req: AdminR
           <p className="flex flex-wrap items-center gap-2">
             <span className="font-semibold">{req.workspace.name}</span>
             <Badge tone="info">{r.wants(planName(plan))}</Badge>
+            {req.couponCode && <Badge tone="good">{t.admin.coupons.badge(req.couponCode)}</Badge>}
             <span className="text-xs text-muted">{r.paidFor(req.months)}</span>
             {!pending && <Badge tone={REQUEST_TONES[req.status]}>{t.status.request[req.status]}</Badge>}
           </p>
@@ -1114,6 +1119,7 @@ export function AdminPage() {
             </div>
           )}
           {tab === 'pricing' && <PlanPricingSettings />}
+          {tab === 'coupons' && <AdminCoupons />}
           {tab === 'messages' && <OtpText />}
           {tab === 'site' && (
             <div className="space-y-6">

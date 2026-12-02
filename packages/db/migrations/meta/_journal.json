@@ -246,6 +246,13 @@
       "when": 1796129450337,
       "tag": "0034_verification_webhooks",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796203577445,
+      "tag": "0035_colorful_mandroid",
+      "breakpoints": true
     }
   ]
 }

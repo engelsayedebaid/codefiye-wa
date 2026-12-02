@@ -19,6 +19,7 @@ import type { FastifyPluginAsyncZod } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import type { Deps } from '../deps';
 import { requirePat } from '../lib/auth';
+import { evaluateCouponSql, insertPaymentCouponReservation } from '../lib/coupons';
 import { ApiError, forbidden, notFound, unavailable, unprocessable } from '../lib/errors';
 import { getEgpQuote } from '../lib/currency';
 import { getPlanPricing } from '../lib/plan-pricing';
@@ -72,6 +73,9 @@ const paymentDto = z.object({
   planId: z.string(),
   months: z.number(),
   amountCents: z.number(),
+  subtotalCents: z.number().nullable().optional(),
+  discountCents: z.number().nullable().optional(),
+  couponCode: z.string().nullable().optional(),
   currency: z.string(),
   /** `kashier`, or `xpay` for payments made before the switch. */
   provider: z.string(),
@@ -89,6 +93,9 @@ const toPaymentDto = (p: PaymentRow) => ({
   planId: p.planId,
   months: p.months,
   amountCents: p.amountCents,
+  subtotalCents: p.subtotalCents ?? null,
+  discountCents: p.discountCents ?? null,
+  couponCode: p.couponCode ?? null,
   currency: p.currency,
   provider: p.provider,
   mode: p.mode,
@@ -130,6 +137,86 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
   };
   const settleKashier = (account: KashierAccount, payment: PaymentRow) => settleAnyKashier(db, account, payment);
 
+  async function openPricedPayment(input: {
+    req: FastifyRequest;
+    planId: string;
+    months: number;
+    mode: KashierMode;
+    couponCode?: string;
+    raw?: Record<string, unknown>;
+  }): Promise<PaymentRow> {
+    const { req, planId, months, mode, couponCode, raw } = input;
+    const [quote, pricing] = await Promise.all([
+      getEgpQuote(sql, (err) => req.log.warn({ err }, 'exchange rates refresh failed')),
+      getPlanPricing(sql),
+    ]);
+    const trimmedCode = couponCode?.trim() || '';
+    if (!trimmedCode) {
+      const egp = planPriceEgp(listedPriceUsd(planId, pricing), months, quote.effective);
+      if (egp === null || egp <= 0) throw unprocessable('This plan cannot be paid online', { planId: ['Request this plan instead'] });
+      const [payment] = await db
+        .insert(payments)
+        .values({
+          workspaceId: req.auth.workspaceId,
+          userId: req.auth.userId,
+          provider: 'kashier',
+          planId,
+          months,
+          amountCents: egp * 100,
+          currency: 'EGP',
+          mode,
+          ...(raw ? { raw: raw as never } : {}),
+        })
+        .returning();
+      return payment!;
+    }
+
+    const createdId = await sql.begin(async (tx) => {
+      const { coupon, quote: cq } = await evaluateCouponSql(tx, {
+        rawCode: trimmedCode,
+        workspaceId: req.auth.workspaceId,
+        planId,
+        months,
+        pricing,
+        egpPerUsd: quote.effective,
+        lock: true,
+      });
+      if (cq.free || cq.finalEgp === null || cq.finalEgp <= 0) {
+        throw unprocessable(
+          'This coupon covers 100% of the plan cost. Activate it directly without online payment.',
+          { couponCode: ['100% discount needs no online payment'] },
+          { code: 'coupon_makes_plan_free' },
+        );
+      }
+      const amountCents = cq.finalEgp * 100;
+      const subtotalCents = (cq.subtotalEgp ?? cq.finalEgp) * 100;
+      const discountCents = (cq.discountEgp ?? 0) * 100;
+      const [row] = await tx<{ id: string }[]>`
+        insert into payments (
+          workspace_id, user_id, provider, plan_id, months, amount_cents, subtotal_cents, discount_cents,
+          coupon_id, coupon_code, currency, mode, raw
+        ) values (
+          ${req.auth.workspaceId}, ${req.auth.userId}, 'kashier', ${planId}, ${months},
+          ${amountCents}, ${subtotalCents}, ${discountCents}, ${coupon.id}, ${coupon.code},
+          'EGP', ${mode}, ${raw ? tx.json(raw as never) : null}
+        )
+        returning id`;
+      await insertPaymentCouponReservation(tx, {
+        couponId: coupon.id,
+        workspaceId: req.auth.workspaceId,
+        userId: req.auth.userId,
+        planId,
+        months,
+        quote: cq,
+        paymentId: row!.id,
+      });
+      return row!.id;
+    });
+
+    const [payment] = await db.select().from(payments).where(eq(payments.id, createdId));
+    return payment!;
+  }
+
   return async (app) => {
     app.get(
       '/payments/kashier',
@@ -163,6 +250,7 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
             months: paymentMonthsSchema.default(1),
             locale: z.enum(['ar', 'en']).default('ar'),
             method: z.enum(KASHIER_METHODS).optional(),
+            couponCode: z.string().trim().max(40).optional(),
           }),
           response: { 201: successSchema(z.object({ payment: paymentDto, sessionUrl: z.string() })) },
         },
@@ -173,41 +261,37 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
         // Test mode serves only admins and the listed test accounts: a customer never pays in the sandbox.
         const account = await getKashierAccountFor(sql, deps.encryptionKey, caller(req));
         if (!account) throw unavailable('Online payment is not available right now', 'kashier_off');
-        const { planId, months, locale, method } = req.body;
+        const { planId, months, locale, method, couponCode } = req.body;
         if (method && !account.methods.includes(method)) throw unprocessable('This payment method is not available', { method: ['Choose one of the offered methods'] });
-        // Priced at the live EGP rate (floored at the admin's), the same quote the dashboard showed.
-        const [quote, pricing, view] = await Promise.all([getEgpQuote(sql, (err) => req.log.warn({ err }, 'exchange rates refresh failed')), getPlanPricing(sql), getKashierSettings(sql, deps.encryptionKey, publicBaseUrl(options.publicUrl, req))]);
-        const egp = planPriceEgp(listedPriceUsd(planId, pricing), months, quote.effective);
-        if (egp === null || egp <= 0) throw unprocessable('This plan cannot be paid online', { planId: ['Request this plan instead'] });
-        const [customer] = await sql<{ email: string }[]>`
-          select email from users where id = coalesce(${req.auth.userId}::uuid, (select owner_id from workspaces where id = ${req.auth.workspaceId}))`;
-        if (!customer) throw forbidden('This workspace has no owner to bill', 'no_owner');
+        const [customer, view] = await Promise.all([
+          sql<{ email: string }[]>`select email from users where id = coalesce(${req.auth.userId}::uuid, (select owner_id from workspaces where id = ${req.auth.workspaceId}))`,
+          getKashierSettings(sql, deps.encryptionKey, publicBaseUrl(options.publicUrl, req)),
+        ]);
+        if (!customer[0]) throw forbidden('This workspace has no owner to bill', 'no_owner');
 
-        const amountCents = egp * 100;
-        const [payment] = await db
-          .insert(payments)
-          .values({ workspaceId: req.auth.workspaceId, userId: req.auth.userId, provider: 'kashier', planId, months, amountCents, currency: 'EGP', mode: account.mode })
-          .returning();
+        const payment = await openPricedPayment({ req, planId, months, mode: account.mode, couponCode });
+        const amountCents = payment.amountCents;
         try {
           const session = await createPaymentSession(account, {
             amountCents,
-            reference: payment!.id,
+            reference: payment.id,
             workspaceId: req.auth.workspaceId,
-            customerEmail: customer.email,
+            customerEmail: customer[0].email,
             description: `${PLANS[planId].name} plan × ${months} ${months === 1 ? 'month' : 'months'}`,
-            redirectUrl: `${returnOrigin(req)}/subscription?payment=${payment!.id}`,
+            redirectUrl: `${returnOrigin(req)}/subscription?payment=${payment.id}`,
             webhookUrl: view[account.mode].webhookUrl,
             locale,
             allowedMethods: allowedMethodsParam(method ? [method] : account.methods, view[account.mode].accountMethods),
             ...(method ? { defaultMethod: method } : {}),
           });
-          const [saved] = await db.update(payments).set({ sessionId: session._id }).where(eq(payments.id, payment!.id)).returning();
+          const [saved] = await db.update(payments).set({ sessionId: session._id }).where(eq(payments.id, payment.id)).returning();
           reply.code(201);
           return ok({ payment: toPaymentDto(saved!), sessionUrl: session.sessionUrl });
         } catch (err) {
           if (!(err instanceof KashierError)) throw err;
           // Only a status is kept (never a key); the customer just sees "try again".
-          await db.update(payments).set({ status: 'failed', error: `session_failed:${err.status}` }).where(eq(payments.id, payment!.id));
+          await db.update(payments).set({ status: 'failed', error: `session_failed:${err.status}` }).where(eq(payments.id, payment.id));
+          await sql`update coupon_redemptions set status = 'released', expires_at = null where payment_id = ${payment.id}`;
           req.log.warn({ status: err.status, message: err.message, mode: account.mode }, 'kashier payment session failed');
           throw new ApiError(502, 'Kashier could not open the payment. Please try again shortly.', undefined, { code: 'kashier_error' });
         }
@@ -225,7 +309,11 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
             'POSTs the order with the card details straight to Kashier’s Direct API (`{host}/v3/orders/`, header `Kashier-Hash`): the card ' +
             'never reaches this server, and the hash binds the amount. 3-D Secure (`AUTHENTICATION_INITIATED`) is completed in a frame. Poll ' +
             '`POST /api/payments/{id}/check` until the payment is no longer `pending`: the order is read back from Kashier before anything is activated.',
-          body: z.object({ planId: z.enum(REQUESTABLE_PLANS), months: paymentMonthsSchema.default(1) }),
+          body: z.object({
+            planId: z.enum(REQUESTABLE_PLANS),
+            months: paymentMonthsSchema.default(1),
+            couponCode: z.string().trim().max(40).optional(),
+          }),
           response: {
             201: successSchema(
               z.object({
@@ -253,30 +341,32 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
         const account = await getKashierAccountFor(sql, deps.encryptionKey, caller(req));
         if (!account) throw unavailable('Online payment is not available right now', 'kashier_off');
         if (!account.methods.includes('card')) throw unprocessable('Card payment is not available', { method: ['Choose one of the offered methods'] });
-        const { planId, months } = req.body;
-        const [quote, pricing, view] = await Promise.all([getEgpQuote(sql, (err) => req.log.warn({ err }, 'exchange rates refresh failed')), getPlanPricing(sql), getKashierSettings(sql, deps.encryptionKey, publicBaseUrl(options.publicUrl, req))]);
-        const egp = planPriceEgp(listedPriceUsd(planId, pricing), months, quote.effective);
-        if (egp === null || egp <= 0) throw unprocessable('This plan cannot be paid online', { planId: ['Request this plan instead'] });
-        const [customer] = await sql<{ email: string }[]>`
-          select email from users where id = coalesce(${req.auth.userId}::uuid, (select owner_id from workspaces where id = ${req.auth.workspaceId}))`;
-        if (!customer) throw forbidden('This workspace has no owner to bill', 'no_owner');
+        const { planId, months, couponCode } = req.body;
+        const [customer, view] = await Promise.all([
+          sql<{ email: string }[]>`select email from users where id = coalesce(${req.auth.userId}::uuid, (select owner_id from workspaces where id = ${req.auth.workspaceId}))`,
+          getKashierSettings(sql, deps.encryptionKey, publicBaseUrl(options.publicUrl, req)),
+        ]);
+        if (!customer[0]) throw forbidden('This workspace has no owner to bill', 'no_owner');
 
-        const amountCents = egp * 100;
-        const [payment] = await db
-          .insert(payments)
-          .values({ workspaceId: req.auth.workspaceId, userId: req.auth.userId, provider: 'kashier', planId, months, amountCents, currency: 'EGP', mode: account.mode, raw: { card: { direct: true } } as never })
-          .returning();
+        const payment = await openPricedPayment({
+          req,
+          planId,
+          months,
+          mode: account.mode,
+          couponCode,
+          raw: { card: { direct: true } },
+        });
         const order = signCardOrder(account, {
-          amountCents,
-          reference: payment!.id,
+          amountCents: payment.amountCents,
+          reference: payment.id,
           workspaceId: req.auth.workspaceId,
-          customerEmail: customer.email,
+          customerEmail: customer[0].email,
           description: `${PLANS[planId].name} plan × ${months} ${months === 1 ? 'month' : 'months'}`,
           webhookUrl: view[account.mode].webhookUrl,
-          merchantRedirect: `${returnOrigin(req)}/subscription?payment=${payment!.id}`,
+          merchantRedirect: `${returnOrigin(req)}/subscription?payment=${payment.id}`,
         });
         reply.code(201);
-        return ok({ payment: toPaymentDto(payment!), order });
+        return ok({ payment: toPaymentDto(payment), order });
       },
     );
 
@@ -291,7 +381,12 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
             'Egyptian wallets). The customer approves it in the app; poll `POST /api/payments/{id}/check` until the payment is no longer `pending` ' +
             '(the webhook settles it too). A number no wallet knows is refused at once (422 `unregistered_wallet`). Nothing is activated on the ' +
             'app’s word: the order is read back from Kashier first.',
-          body: z.object({ planId: z.enum(REQUESTABLE_PLANS), months: paymentMonthsSchema.default(1), mobile: z.string().trim().regex(EGYPTIAN_MOBILE, 'An Egyptian mobile number (01xxxxxxxxx)') }),
+          body: z.object({
+            planId: z.enum(REQUESTABLE_PLANS),
+            months: paymentMonthsSchema.default(1),
+            mobile: z.string().trim().regex(EGYPTIAN_MOBILE, 'An Egyptian mobile number (01xxxxxxxxx)'),
+            couponCode: z.string().trim().max(40).optional(),
+          }),
           response: { 201: successSchema(z.object({ payment: paymentDto })) },
         },
       },
@@ -301,25 +396,27 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
         const account = await getKashierAccountFor(sql, deps.encryptionKey, caller(req));
         if (!account) throw unavailable('Online payment is not available right now', 'kashier_off');
         if (!account.methods.includes('wallet')) throw unprocessable('Wallet payment is not available', { method: ['Choose one of the offered methods'] });
-        const { planId, months, mobile } = req.body;
-        const [quote, pricing, view] = await Promise.all([getEgpQuote(sql, (err) => req.log.warn({ err }, 'exchange rates refresh failed')), getPlanPricing(sql), getKashierSettings(sql, deps.encryptionKey, publicBaseUrl(options.publicUrl, req))]);
-        const egp = planPriceEgp(listedPriceUsd(planId, pricing), months, quote.effective);
-        if (egp === null || egp <= 0) throw unprocessable('This plan cannot be paid online', { planId: ['Request this plan instead'] });
-        const [customer] = await sql<{ email: string }[]>`
-          select email from users where id = coalesce(${req.auth.userId}::uuid, (select owner_id from workspaces where id = ${req.auth.workspaceId}))`;
-        if (!customer) throw forbidden('This workspace has no owner to bill', 'no_owner');
+        const { planId, months, mobile, couponCode } = req.body;
+        const [customer, view] = await Promise.all([
+          sql<{ email: string }[]>`select email from users where id = coalesce(${req.auth.userId}::uuid, (select owner_id from workspaces where id = ${req.auth.workspaceId}))`,
+          getKashierSettings(sql, deps.encryptionKey, publicBaseUrl(options.publicUrl, req)),
+        ]);
+        if (!customer[0]) throw forbidden('This workspace has no owner to bill', 'no_owner');
 
-        const amountCents = egp * 100;
-        const [payment] = await db
-          .insert(payments)
-          .values({ workspaceId: req.auth.workspaceId, userId: req.auth.userId, provider: 'kashier', planId, months, amountCents, currency: 'EGP', mode: account.mode })
-          .returning();
+        const payment = await openPricedPayment({ req, planId, months, mode: account.mode, couponCode });
         try {
-          const order = await initiateWalletPayment(account, { amountCents, reference: payment!.id, workspaceId: req.auth.workspaceId, customerEmail: customer.email, mobile, webhookUrl: view[account.mode].webhookUrl });
+          const order = await initiateWalletPayment(account, {
+            amountCents: payment.amountCents,
+            reference: payment.id,
+            workspaceId: req.auth.workspaceId,
+            customerEmail: customer[0].email,
+            mobile,
+            webhookUrl: view[account.mode].webhookUrl,
+          });
           const [saved] = await db
             .update(payments)
             .set({ kashierOrderId: order.systemOrderId, raw: { wallet: { mobile: `${mobile.slice(0, 3)}•••••${mobile.slice(-3)}`, transactionId: order.transactionId } } as never })
-            .where(eq(payments.id, payment!.id))
+            .where(eq(payments.id, payment.id))
             .returning();
           reply.code(201);
           return ok({ payment: toPaymentDto(saved!) });
@@ -327,7 +424,8 @@ export function paymentRoutes(deps: Deps, options: Options): FastifyPluginAsyncZ
           if (!(err instanceof KashierError)) throw err;
           const refusal = err instanceof KashierWalletError ? err.refusal : null;
           // Only a status is kept (never a key); a refused number is the customer's to fix, anything else "try again".
-          await db.update(payments).set({ status: 'failed', error: refusal ?? `initiate_failed:${err.status}` }).where(eq(payments.id, payment!.id));
+          await db.update(payments).set({ status: 'failed', error: refusal ?? `initiate_failed:${err.status}` }).where(eq(payments.id, payment.id));
+          await sql`update coupon_redemptions set status = 'released', expires_at = null where payment_id = ${payment.id}`;
           if (refusal === 'unregistered_wallet') throw unprocessable('This number is not registered with any mobile wallet', { mobile: ['Enter the number of an active wallet'] }, { code: 'unregistered_wallet' });
           req.log.warn({ status: err.status, message: err.message, mode: account.mode }, 'kashier wallet request failed');
           throw new ApiError(502, 'Kashier could not start the wallet payment. Please try again shortly.', undefined, { code: 'kashier_error' });
